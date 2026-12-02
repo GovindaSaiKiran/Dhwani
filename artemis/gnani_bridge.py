@@ -45,11 +45,8 @@ except ImportError:
 # ==============================================================================
 # Gnani API Credentials & Endpoints
 # ==============================================================================
-GNANI_API_KEY = os.getenv(
-    "GNANI_API_KEY",
-    "vach_1ytE2CY5X2EduQ4nyGf84GfIvTvKAP4wH5OsfQ2woUHE3xrsRKK8dCSt9BTqAdqPjuxDHTfj18VIv5PWIvlOTir1CONIYqPa_08a03714455c84a662a38e5577a5de12",
-).strip()
-KEY_ID_HEADER = os.getenv("GNANI_KEY_ID", "G1o2v3i4n5daS7aiKiran").strip()
+GNANI_API_KEY = os.getenv("GNANI_API_KEY", "").strip()
+KEY_ID_HEADER = os.getenv("GNANI_KEY_ID", "").strip()
 
 STT_ENDPOINT = "https://api.vachana.ai/stt/v3"
 STT_MODEL = "prisma-v3.0"

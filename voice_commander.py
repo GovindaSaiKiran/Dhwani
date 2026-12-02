@@ -52,13 +52,17 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 # Process tracking for clean aborts
 active_artemis_proc = None
+task_was_aborted = False
 
 def _handle_exit_signal(signum, frame):
     global active_artemis_proc
     if active_artemis_proc:
         try:
-            active_artemis_proc.terminate()
-            active_artemis_proc.kill()
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(active_artemis_proc.pid)], capture_output=True, check=False)
+            else:
+                active_artemis_proc.terminate()
+                active_artemis_proc.kill()
         except Exception:
             pass
     sys.exit(0)
@@ -130,9 +134,18 @@ class TelemetryTimer:
         print(line, flush=True)
         return line
 
+from dhwani.audio_capture import AudioManager, HalfDuplexGate, VADConfig
+
+_CLI_HALF_DUPLEX = HalfDuplexGate()
+_CLI_AUDIO_MGR = AudioManager(half_duplex=_CLI_HALF_DUPLEX)
+
+
 def gnani_synth_play(text: str, lang: str = "en-IN", voice: str = None, play_audio: bool = True, output_path: str = "response.wav") -> str:
     chosen_voice = voice or ACTIVE_VOICE or "Lakshmi"
-    return _raw_gnani_synth_play(text, lang=lang, voice=chosen_voice, play_audio=play_audio, output_path=output_path)
+    wav_path = synthesize_speech(text, output_path=output_path, lang=lang, voice=chosen_voice)
+    if wav_path and play_audio:
+        _CLI_AUDIO_MGR.play_wav(wav_path)
+    return wav_path
 
 # ==============================================================================
 # Configuration & Hardware Targeting
@@ -924,35 +937,68 @@ def extract_wake_word(text: str, wake_word: str = "vinda") -> tuple[bool, str]:
     return False, text_clean
 
 
-def is_stop_command(text: str, lang_code: str = "en-IN") -> bool:
-    """Checks if text contains an explicit emergency stop/cancel command in any supported language."""
+STOP_PHRASES = {
+    "stop", "quit", "cancel", "abort", "halt", "pause", "exit", "terminate", "nevermind", "never mind",
+    "stop task", "quit task", "cancel task", "stop it", "quit it", "kill task",
+    "stop that going task", "stop going task", "stop current task", "quit going task",
+    "stop the task", "quit the task", "cancel the task", "stop that task", "quit that task",
+    "stop the going task", "quit the going task", "stop doing that",
+    "ఆపు", "ఆపండి", "వద్దు", "ఆపరా", "ఆపుము", "క్విట్", "టాస్క్ ఆపు", "టాస్క్ ఆపండి", "ఆపేయ్", "బంద్ చేయి",
+    "రుకో", "रोको", "रुक", "बस", "बंद करो", "रोक दो", "క్విట్", "टास्क रोको", "टास्क बंद करो", "रोक लो",
+    "थांबवा", "थांबा", "नको", "बंद करा", "क्विट",
+    "நிறுத்து", "நில்", "போதும்", "வேண்டாம்", "நிறுத்துங்கள்", "குவிட்",
+    "ನಿಲ್ಲಿಸು", "ನಿಲ್ಲು", "ಬೇಡ", "ಸಾಕು", "ಕ್ವಿಟ್",
+    "ବନ୍ଦ କର", "ଅଟକ", "ରୁହ", "କ୍ୱିଟ୍",
+    "ruk", "roko", "bas", "aapu", "aapandi", "nillisu", "thambva", "band kara", "band karo"
+}
+
+
+def is_stop_phrase(text: str) -> bool:
+    """Checks if a text string expresses a stop, quit, or abort intent."""
     if not text:
         return False
-    lower = text.strip().lower()
-    stop_tokens = [
-        "stop", "cancel", "abort", "halt", "pause", "exit", "quit", "nevermind", "never mind",
-        "ఆపు", "ఆపండి", "వద్దు", "ఆపరా", "ఆపుము", "రుకో", "रोको", "रुक", "बस", "बंद करो", "रोक दो",
-        "थांबवा", "थांबा", "नको", "बंद करा", "நிறுத்து", "நில்", "போதும்", "வேண்டாம்",
-        "ನಿಲ್ಲಿಸು", "ನಿಲ್ಲು", "ಬೇಡ", "ବନ୍ଦ କର", "ଅଟକ", "ରୁହ",
-        "ruk", "roko", "bas", "aapu", "aapandi", "nillisu", "thambva", "band kara", "band karo"
-    ]
-    if lower in stop_tokens:
+    clean = text.strip().lower()
+    clean = re.sub(r"^[^\w\s]+|[.!?,;:\"']+$", "", clean).strip()
+    if clean in STOP_PHRASES:
         return True
     pattern = (
-        r"\b(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?"
-        r"(?:stop|cancel|abort|halt|pause|never\s*mind|exit|quit|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva)\b"
+        r"^(?:please\s+)?(?:stop|quit|cancel|abort|halt|pause|never\s*mind|exit|kill|terminate|"
+        r"ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|"
+        r"ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)"
+        r"(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$"
     )
-    if re.search(pattern, lower, re.IGNORECASE):
+    if re.search(pattern, clean, re.IGNORECASE):
         return True
-    for token in ["ఆపు", "ఆపండి", "వద్దు", "రుకో", "रोको", "बंद करो", "थांबवा", "थांबा", "बंद करा", "நிறுத்து", "நில்", "ನಿಲ್ಲಿಸು", "ನಿಲ್ಲು", "ବନ୍ଦ କର"]:
+    for token in ["ఆపు", "ఆపండి", "వద్దు", "క్విట్", "రుకో", "रोको", "रुक", "बंद करो", "थांबवा", "थांबा", "நிறுத்து", "நில்", "ನಿಲ್ಲಿಸು", "ବନ୍ଦ କର"]:
         if token in text:
             return True
     return False
 
 
+def is_stop_command(
+    text: str,
+    lang_code: str = "en-IN",
+    require_wake_word: bool = False,
+    wake_word: str = "vinda",
+) -> bool:
+    """Checks if text contains an explicit emergency stop/cancel command.
+    If require_wake_word is True, the text MUST be prefixed with the wake word (e.g. 'Vinda stop', 'Vinda quit').
+    If require_wake_word is False, either 'Vinda stop' or bare 'stop' is accepted.
+    """
+    if not text:
+        return False
+    has_trigger, stripped = extract_wake_word(text, wake_word=wake_word)
+    if has_trigger:
+        return is_stop_phrase(stripped)
+    if require_wake_word:
+        return False
+    return is_stop_phrase(text)
+
+
 def abort_active_tasks(serial: str = TARGET_DEVICE_SERIAL, lang_code: str = "en-IN", play_audio: bool = True) -> str:
     """Terminates active Artemis runners, resets phone to Home, and announces cancellation."""
-    global active_artemis_proc
+    global active_artemis_proc, task_was_aborted
+    task_was_aborted = True
     if active_artemis_proc:
         try:
             pid = active_artemis_proc.pid
@@ -1005,105 +1051,25 @@ def record_audio(
     require_speech: bool = False,
     idle_timeout: float = 2.8,
 ) -> str:
-    """Records audio using continuous chunk reading with dynamic Voice Activity Detection (VAD)."""
+    """Records audio using shared AudioManager with adaptive post-warmup VAD and half-duplex gating."""
     global LAST_RECORDED_DURATION
-    chunk_size = int(sample_rate * 0.1)  # 100ms
-    speech_start_threshold = silence_threshold + 40.0
-    speech_end_threshold = max(180.0, silence_threshold - 60.0)
-
-    frames = []
-    initial_chunks = []
-    speech_started = False
-    speech_start_time = None
-    silence_start_time = None
-    calibrated = False
-    start_time = time.time()
-
-    print(f"\n[Microphone:VAD] 🎙️  Listening with adaptive VAD (silence_break={silence_duration}s, idle={idle_timeout}s)...", flush=True)
-
-    def handle_chunk(chunk_samples: np.ndarray) -> bool:
-        nonlocal speech_started, speech_start_time, silence_start_time, calibrated, speech_start_threshold, speech_end_threshold
-        frames.append(chunk_samples)
-        rms = calculate_rms(chunk_samples)
-
-        # Baseline noise floor calibration during first ~200ms
-        if not calibrated:
-            initial_chunks.append(rms)
-            if len(initial_chunks) >= 2:
-                baseline_rms = float(np.mean(initial_chunks))
-                speech_start_threshold = max(silence_threshold, baseline_rms * 1.6 + 30.0)
-                speech_end_threshold = max(160.0, baseline_rms * 1.15 + 15.0)
-                calibrated = True
-
-        if not speech_started:
-            if rms >= speech_start_threshold:
-                speech_started = True
-                speech_start_time = time.time()
-                print(f"[VAD] 🗣️  Speech detected (RMS: {rms:.1f} > {speech_start_threshold:.0f})! Dynamic recording active.", flush=True)
-            elif require_speech and (time.time() - start_time >= idle_timeout):
-                # Idle silence in continuous mode: cycle turn cleanly without burning STT API
-                return True
-        else:
-            time_speaking = time.time() - speech_start_time
-            if rms < speech_end_threshold:
-                if silence_start_time is None:
-                    silence_start_time = time.time()
-                else:
-                    silence_elapsed = time.time() - silence_start_time
-                    if time_speaking >= 0.35 and silence_elapsed >= silence_duration:
-                        print(f"[VAD] 🤫 Auto-silence cutoff triggered ({silence_elapsed:.2f}s trailing silence).", flush=True)
-                        return True
-            else:
-                silence_start_time = None
-        return False
-
-    if HAS_PYAUDIO and pyaudio:
-        p = pyaudio.PyAudio()
-        stream = p.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=sample_rate,
-            input=True,
-            frames_per_buffer=chunk_size,
-        )
-        try:
-            while True:
-                data = stream.read(chunk_size, exception_on_overflow=False)
-                samples = np.frombuffer(data, dtype=np.int16)
-                if handle_chunk(samples):
-                    break
-                if time.time() - start_time >= max_timeout:
-                    print(f"[VAD] ⏱️  Failsafe max timeout ({max_timeout:.0f}s) reached.", flush=True)
-                    break
-        finally:
-            stream.stop_stream()
-            stream.close()
-            p.terminate()
-    else:
-        with sd.InputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=chunk_size) as stream:
-            while True:
-                samples, _ = stream.read(chunk_size)
-                flat_samples = samples.flatten()
-                if handle_chunk(flat_samples):
-                    break
-                if time.time() - start_time >= max_timeout:
-                    print(f"[VAD] ⏱️  Failsafe max timeout ({max_timeout:.0f}s) reached.", flush=True)
-                    break
-
-    if require_speech and not speech_started:
+    cfg = VADConfig(
+        sample_rate=sample_rate,
+        min_start_rms=max(180.0, silence_threshold),
+        silence_duration_s=silence_duration,
+        no_speech_timeout_s=idle_timeout if require_speech else min(max_timeout, 6.0),
+        max_record_timeout_s=max_timeout,
+    )
+    print(f"\n[Microphone:VAD] 🎙️  Listening with adaptive VAD (silence_break={silence_duration}s, idle={cfg.no_speech_timeout_s}s)...", flush=True)
+    res = _CLI_AUDIO_MGR.record_utterance(output_path=output_path, config=cfg)
+    if not res.ok:
         LAST_RECORDED_DURATION = 0.0
+        if res.error:
+            print(f"[Microphone:VAD] ℹ️  {res.error} ({res.reason})", flush=True)
         return ""
-
-    if frames:
-        full_audio = np.concatenate(frames)
-    else:
-        full_audio = np.zeros(sample_rate, dtype=np.int16)
-
-    recorded_duration = len(full_audio) / sample_rate
-    LAST_RECORDED_DURATION = recorded_duration
-    print(f"[Microphone] ✔ Recording finished ({recorded_duration:.2f}s). Saving to '{output_path}'", flush=True)
-    sf.write(output_path, full_audio, sample_rate, subtype="PCM_16")
-    return output_path
+    LAST_RECORDED_DURATION = res.duration_s
+    print(f"[Microphone] ✔ Recording finished ({res.duration_s:.2f}s, reason={res.reason}). Saved to '{output_path}'", flush=True)
+    return res.audio_path or ""
 
 
 # ==============================================================================
@@ -1384,11 +1350,17 @@ def dispatch_artemis_fallback(
     ]
     print(f"[Artemis] Executing in {artemis_dir}: {' '.join(artemis_cmd)}")
 
-    global active_artemis_proc
+    global active_artemis_proc, task_was_aborted
+    task_was_aborted = False
     try:
         proc = subprocess.Popen(artemis_cmd, cwd=str(artemis_dir), env=env)
         active_artemis_proc = proc
         proc.wait()
+
+        # If user explicitly aborted via "Vinda stop" / "Vinda quit", abort_active_tasks already spoke
+        if task_was_aborted:
+            print("[Artemis] Task was aborted by user; skipping redundant finish announcement.", flush=True)
+            return "Task stopped."
 
         success_messages = {
             "en-IN": "Task completed successfully.",
@@ -1589,8 +1561,33 @@ def execute_on_device(
 
 
 # ==============================================================================
-# Continuous Always-On Listening Loop with Wake-Word Gating
+# Asynchronous Task Dispatcher & Continuous Always-On Listening Loop
 # ==============================================================================
+def dispatch_task_async(
+    command: str,
+    serial: str = TARGET_DEVICE_SERIAL,
+    lang_code: str = "en-IN",
+    play_audio: bool = True,
+    timer: TelemetryTimer | None = None,
+) -> threading.Thread:
+    """Dispatches execute_on_device in a daemon background thread so continuous listening does not block."""
+    def _runner():
+        try:
+            execute_on_device(
+                transcript=command,
+                serial=serial,
+                lang_code=lang_code,
+                play_audio=play_audio,
+                timer=timer,
+            )
+        except Exception as exc:
+            print(f"[AsyncRunner] Task exception: {exc}", flush=True)
+
+    t = threading.Thread(target=_runner, daemon=True, name="ArtemisTaskWorker")
+    t.start()
+    return t
+
+
 def run_continuous_loop(
     serial: str = TARGET_DEVICE_SERIAL,
     lang_code: str = "en-IN",
@@ -1605,6 +1602,7 @@ def run_continuous_loop(
     print("=" * 70, flush=True)
     print(f"👂 ALWAYS-ON LISTENING ACTIVE // TRIGGER: '{wake_word.upper()}' // LANG: {lang_code}", flush=True)
     print(f"Ambient conversation without '{wake_word}' will be silently filtered.", flush=True)
+    print(f"To stop an active task, say: '{wake_word} stop' or '{wake_word} quit'.", flush=True)
     print("=" * 70, flush=True)
 
     awaiting_command_until = 0.0
@@ -1642,23 +1640,31 @@ def run_continuous_loop(
             now = time.time()
             in_awaiting_window = (now < awaiting_command_until)
 
-            # 3. Emergency STOP / ABORT check (ALWAYS active, with or without trigger name!)
-            if is_stop_command(raw, lang_code=lang_code):
-                print(f"[Router:Emergency] 🛑 Stop requested: aborting active tasks and returning to Home.", flush=True)
+            # 3. Check for Wake Word Trigger ("Vinda")
+            has_trigger, stripped_command = extract_wake_word(raw, wake_word=wake_word)
+
+            # 4. Emergency STOP / QUIT check (Must be trigger-prefixed or during active window!)
+            is_stop_intent = False
+            if has_trigger and is_stop_phrase(stripped_command):
+                is_stop_intent = True
+            elif in_awaiting_window and is_stop_phrase(raw):
+                is_stop_intent = True
+
+            if is_stop_intent:
+                print(f"[Router:Emergency] 🛑 Stop requested ('{raw}'): aborting active tasks and returning to Home.", flush=True)
                 abort_active_tasks(serial=serial, lang_code=lang_code, play_audio=play_audio)
                 awaiting_command_until = 0.0
                 timer.report()
                 continue
 
-            # 4. Pending confirmation check
-            if pending_mgr.get_pending():
-                execute_on_device(raw, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
+            # 5. Pending confirmation check (if user is answering a disambiguation prompt)
+            if pending_mgr.get_pending() and (has_trigger or in_awaiting_window):
+                candidate = stripped_command if has_trigger else raw
+                execute_on_device(candidate, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
                 awaiting_command_until = 0.0
                 continue
 
-            # 5. Check for Wake Word Trigger ("Vinda")
-            has_trigger, stripped_command = extract_wake_word(raw, wake_word=wake_word)
-
+            # 6. Trigger Handling
             if has_trigger:
                 if not stripped_command:
                     # User said just "Vinda" or "Hey Vinda"!
@@ -1675,24 +1681,30 @@ def run_continuous_loop(
                     # User said "Vinda open YouTube" or similar in one sentence!
                     print(f"[WakeWord] 🚀 Trigger + Command: '{stripped_command}'", flush=True)
                     awaiting_command_until = 0.0
-                    execute_on_device(stripped_command, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
+                    if active_artemis_proc is not None:
+                        print("[WakeWord] 🔄 Pre-empting existing task with new command...")
+                        abort_active_tasks(serial=serial, lang_code=lang_code, play_audio=False)
+                    dispatch_task_async(stripped_command, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
                     continue
 
-            # 6. If inside the awaiting command window, treat raw as the command
+            # 7. If inside the awaiting command window, treat raw as the command
             if in_awaiting_window:
                 print(f"[WakeWord] 🎯 Command received during active window: '{raw}'", flush=True)
                 awaiting_command_until = 0.0
-                execute_on_device(raw, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
+                if active_artemis_proc is not None:
+                    print("[WakeWord] 🔄 Pre-empting existing task with new command...")
+                    abort_active_tasks(serial=serial, lang_code=lang_code, play_audio=False)
+                dispatch_task_async(raw, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
                 continue
 
-            # 7. Ambient conversation filtering
+            # 8. Ambient conversation filtering
             if require_wake_word:
                 print(f"[WakeWord] 🤫 Ambient conversation filtered (No '{wake_word}' trigger): \"{raw}\"", flush=True)
                 timer.report()
                 continue
             else:
                 # If wake word not required, execute directly
-                execute_on_device(raw, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
+                dispatch_task_async(raw, serial=serial, lang_code=lang_code, play_audio=play_audio, timer=timer)
 
         except KeyboardInterrupt:
             print("[Continuous] Stopped by user.", flush=True)

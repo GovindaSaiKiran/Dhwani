@@ -1937,8 +1937,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!promptText) return;
       const lower = promptText.trim().toLowerCase();
 
-      // Intercept STOP commands immediately!
-      if (/^(stop|cancel|abort|halt|pause|ఆపు|ఆపండి|రుకో|రోకో|நிறுத்து|नಿಲ್ಲಿಸು|थांबवा|exit|never\s*mind)$/i.test(lower)) {
+      // Intercept STOP / QUIT commands immediately!
+      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
         stopTask();
         return;
       }
@@ -2119,7 +2119,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     socket.on('task_stopped', (data) => {
       appendLog('SYS', '🛑 Task stopped by voice command.');
-      stopTask();
+      if (isAlwaysListening) {
+        routeBadge.className = 'route-candy-tag';
+        routeBadge.innerHTML = '<span>🟢 Always On: Vinda</span>';
+        transcriptText.className = 'transcript-content';
+        transcriptText.textContent = 'Task stopped. Still listening... Say "Vinda" to command!';
+        isTransmitting = false;
+        pillTransmitter.classList.remove('transmitting');
+        pillLabel.textContent = 'Active: Say "Vinda"';
+      } else {
+        stopTask();
+      }
     });
 
     socket.on('telemetry_timing', (data) => {
@@ -2398,8 +2408,16 @@ def api_simulate():
 
     prompt = prompt.strip()
 
-    # Intercept STOP / CANCEL commands immediately even if pipeline is active!
-    if re.search(r"^(?:stop|cancel|abort|halt|pause|never\s*mind|exit|ruk|roko|bas|ఆపు|ఆపండి|రుకో|நிறுத்து|नಿಲ್ಲಿಸು|थांबवा)$", prompt, re.IGNORECASE):
+    # Intercept STOP / QUIT / CANCEL commands immediately even if pipeline is active!
+    if re.search(
+        r"^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?"
+        r"(?:stop|quit|cancel|abort|halt|pause|never\s*mind|exit|kill|terminate|"
+        r"ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|"
+        r"ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)"
+        r"(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$",
+        prompt,
+        re.IGNORECASE,
+    ):
         return api_stop()
 
     if execution_lock.locked():

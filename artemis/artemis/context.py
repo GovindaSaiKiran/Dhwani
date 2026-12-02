@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from pathlib import Path
 from typing import Any, Literal, TYPE_CHECKING
@@ -212,10 +213,21 @@ class ArtemisContext(DeviceClientAccessors, BaseModel):
         # Drain in-flight step-summary jobs before the generic background-task
         # sweep: the shared service owns its own bounded flush semantics. On an
         # exceptional exit the flush is skipped and the jobs are cancelled below.
+        flush_timeout_override: float | None = None
+        raw_flush_timeout = os.getenv("ARTEMIS_MEMORY_FLUSH_TIMEOUT_S", "").strip()
+        if raw_flush_timeout:
+            try:
+                flush_timeout_override = max(0.0, float(raw_flush_timeout))
+            except ValueError:
+                flush_timeout_override = None
+
         if self.step_memory is not None and callable(getattr(self.step_memory, "flush", None)):
             try:
                 if exc_type is None:
-                    await self.step_memory.flush()
+                    if flush_timeout_override is not None:
+                        await self.step_memory.flush(timeout_seconds=flush_timeout_override)
+                    else:
+                        await self.step_memory.flush()
                 else:
                     await self.step_memory.flush(timeout_seconds=0.0)
             except Exception as exc:
@@ -228,7 +240,10 @@ class ArtemisContext(DeviceClientAccessors, BaseModel):
         if chunker is not None and callable(getattr(chunker, "flush", None)):
             try:
                 if exc_type is None:
-                    await chunker.flush()
+                    if flush_timeout_override is not None:
+                        await chunker.flush(timeout_seconds=flush_timeout_override)
+                    else:
+                        await chunker.flush()
                 else:
                     await chunker.flush(timeout_seconds=0.0)
             except Exception as exc:

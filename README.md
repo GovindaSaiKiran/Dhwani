@@ -98,19 +98,28 @@ With Dhwani, users **never have to look at the screen or touch the phone**. They
 
 ## ⚡ Key Innovations & Breakthroughs
 
-### 1. "Vinda" Multi-Lingual Wake-Word Engine & Silent Filtering
+### 1. "Vinda" Strict Wake-Word Trigger & Ambient Filtering
+- **Strict Trigger-Point Task Gating**:
+  - The voice assistant **only executes tasks when prefixed with the "Vinda" trigger point** (e.g., *"Vinda open settings"*, *"విందా సెట్టింగ్స్ తెరువు"*, *"विंदा सेटिंग्स खोलो"*).
+  - Ambient speech, conversations with friends, or background TV chatter without the trigger word are automatically and silently filtered (`[WakeWord] 🤫 Ambient conversation filtered`), guaranteeing zero accidental actions.
 - **Two Flexible Trigger Modes**:
-  1. **Pure Trigger ("Vinda" / "హే విందా" / "हे विंदा")**: System speaks an immediate localized prompt (*"Yes? How can I help you?"* / *"చెప్పండి, నేను మీకు ఎలా సహాయపడగలను?"* / *"हाँ, मैं आपकी क्या मदद कर सकता हूँ?"*) and opens a **10-second active window** where commands are accepted without repeating the trigger word.
-  2. **Trigger + Command ("Vinda turn on flashlight" / "విందా హోమ్")**: Automatically strips the wake word and executes the command immediately without delay.
-- **Silent Ambient Noise & Chatter Filtering**: Background speech without the wake word and outside the active window is filtered silently (`[WakeWord] 🤫 Ambient conversation filtered`), preventing accidental triggers.
-- **Phonetic Variations Supported**: English & 6 Indic scripts (`vinda`, `winda`, `binda`, `venda`, `vindha`, `windha`, `govinda`, `విందా`, `వింద`, `विंदा`, `விந்தா`, `ವಿಂದಾ`, `ବିନ୍ଦା`).
+  1. **Pure Trigger ("Vinda" / "హే విందా" / "हे विंदा")**: System speaks an immediate localized prompt (*"Yes? How can I help you?"* / *"చెప్పండి, నేను మీకు ఎలా సహాయపడగలను?"* / *"हाँ, मैं आपकी क्या मदद कर सकता हूँ?"*) and opens a **10-second active window** where commands are accepted directly without repeating the trigger word.
+  2. **Trigger + Command ("Vinda open YouTube" / "విందా హోమ్")**: Automatically strips the wake word and executes the command immediately without waiting.
+- **Multi-Script Phonetic Normalization**: English & 6 Indic scripts (`vinda`, `winda`, `binda`, `venda`, `vindha`, `windha`, `govinda`, `విందా`, `వింద`, `विंदा`, `விந்தா`, `ವಿಂದಾ`, `ବିନ୍ଦା`).
 
-### 2. Universal Barge-In Emergency Stop Commands
-- **Universal Voice Interruption**: Saying `"stop"`, `"cancel"`, `"ఆపు"`, `"ఆపండి"`, `"రోకో"`, `"रुको"`, `"थांबवा"`, `"நிறுத்து"`, `"नಿಲ್ಲಿಸು"`, or `"band karo"` at any point during task execution immediately:
-  - Kills any active autonomous Artemis or vision runner via OS process tree termination (`taskkill /F /T /PID`).
-  - Sends Android `Back` (keyevent 4) and `Home` (keyevent 3) to clear and reset the phone screen.
-  - Speaks a native language cancellation confirmation aloud (*"Task stopped. Returning to home screen."* / *"టాస్క్ ఆపివేయబడింది. హోమ్ స్క్రీన్‌కు తిరిగి వెళ్తున్నాను."*).
-- **One-Click Web UI Stop**: Clicking **Stop [Esc]** in the Web UI triggers the exact same instant process abortion.
+### 2. Trigger-Gated Emergency Stop ("Vinda Stop" / "Vinda Quit")
+- **Trigger-Gated Task Abort**: In always-listening mode, to stop or abort an active running task, the user must explicitly use the trigger point:
+  - **English**: *"Vinda stop"*, *"Vinda quit"*, *"Vinda stop that going task"*, *"Vinda stop going task"*, *"Vinda cancel"*, *"Hey Vinda stop"*, *"Vinda quit task"*.
+  - **Telugu**: *"విందా ఆపు"*, *"విందా క్విట్"*, *"విందా ఆపండి"*, *"విందా టాస్క్ ఆపు"*, *"విందా బంద్ చేయి"*.
+  - **Hindi**: *"विंदा रुको"*, *"विंदा रोको"*, *"विंदा बंद करो"*, *"विंदा क्विट"*, *"विंदा टास्क रोको"*.
+  - **Tamil**: *"விந்தா நிறுத்து"*, *"விந்தா நில்"*, *"விந்தா குவிட்"*.
+  - **Kannada**: *"ವಿಂದಾ ನಿಲ್ಲಿಸು"*, *"ವಿಂದಾ ನಿಲ್ಲು"*, *"ವಿಂದಾ ಕ್ವಿಟ್"*.
+- **Immunity from Ambient Chatter**: Spoken words like "stop" or "quit" uttered in casual conversation without "Vinda" are strictly ignored as ambient chatter, preventing accidental task cancellations while tasks are in progress.
+- **Non-Blocking Asynchronous Execution (`dispatch_task_async`)**:
+  - Autonomous multi-step vision tasks (which take 15–40 seconds) run in background worker threads so the main continuous listening loop never blocks.
+  - The microphone remains continuously open with dynamic Voice Activity Detection (VAD), allowing the user to say *"Vinda stop"* at any second to immediately terminate running tasks via `taskkill /F /T /PID`, send Android Back (`4`) & Home (`3`) keys, and speak cancellation aloud.
+- **Persistent Always-On Mode**: Stopping an individual task does not kill the voice engine; the system immediately stays ready in always-listening mode for the next *"Vinda"* command.
+- **One-Click Web UI Stop**: Clicking **Stop [Esc]** in the Web UI or pressing the Escape key triggers the exact same instant process abortion.
 
 ### 3. Adaptive Listening Breaks & Smart VAD
 - **Ambient Noise Floor Calibration**: Dynamically samples the first 200ms of audio to calibrate ambient room noise, automatically setting speech thresholds relative to the room floor.

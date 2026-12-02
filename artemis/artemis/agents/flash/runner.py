@@ -41,6 +41,7 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import uuid
@@ -585,7 +586,14 @@ class FlashRunner:
             )
         )
         if self.summarizer:
-            await self.summarizer.flush()
+            raw_flush_timeout = os.getenv("ARTEMIS_MEMORY_FLUSH_TIMEOUT_S", "").strip()
+            if raw_flush_timeout:
+                try:
+                    await self.summarizer.flush(timeout_seconds=max(0.0, float(raw_flush_timeout)))
+                except ValueError:
+                    await self.summarizer.flush()
+            else:
+                await self.summarizer.flush()
         return final_report
 
     async def _capture_post_screenshot(
@@ -1169,7 +1177,14 @@ class FlashRunner:
                 return final_report_from_calls
 
         if self.summarizer:
-            await self.summarizer.flush()
+            raw_flush_timeout = os.getenv("ARTEMIS_MEMORY_FLUSH_TIMEOUT_S", "").strip()
+            if raw_flush_timeout:
+                try:
+                    await self.summarizer.flush(timeout_seconds=max(0.0, float(raw_flush_timeout)))
+                except ValueError:
+                    await self.summarizer.flush()
+            else:
+                await self.summarizer.flush()
 
         if final_report is None:
             explanation = (

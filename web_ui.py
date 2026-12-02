@@ -33,11 +33,22 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 from flask import Flask, jsonify, render_template_string, request, send_file
 from flask_socketio import SocketIO, emit
 import requests
 
+from dhwani.audio_capture import AudioManager
+from dhwani.config import (
+    MEMORY_FILE as DHWANI_MEMORY_FILE,
+    WORKSPACE_DIR as DHWANI_WORKSPACE_DIR,
+    find_adb_binary,
+    get_flask_secret_key,
+    sanitize_diagnostic_text,
+)
+from dhwani.pipeline import DhwaniPipeline
+from dhwani.voice_session import VoiceSessionManager
 from gnani_bridge import (
     PAN_INDIAN_LANGUAGES,
     play_audio_file,
@@ -48,62 +59,98 @@ from gnani_bridge import (
 # ==============================================================================
 # Configuration & Paths
 # ==============================================================================
-WORKSPACE_DIR = Path(r"C:\Users\Asus\Downloads\Artemis").resolve()
+WORKSPACE_DIR = DHWANI_WORKSPACE_DIR
 PYTHON_BIN = sys.executable
 VOICE_COMMANDER_SCRIPT = WORKSPACE_DIR / "voice_commander.py"
-MEMORY_FILE = WORKSPACE_DIR / "user_memory.json"
-ADB_BIN = (
-    shutil.which("adb")
-    or os.getenv("ADB_PATH")
-    or r"C:\Users\Asus\Downloads\Android\platform-tools-latest-windows\platform-tools\adb.exe"
-    or "adb"
-)
+MEMORY_FILE = DHWANI_MEMORY_FILE
+ADB_BIN = find_adb_binary()
+
+def _emit_pipeline_event(event_name: str, payload: dict):
+    """Emit structured Socket.IO events safely."""
+    socketio.emit(event_name, payload)
+    ts = time.strftime("%H:%M:%S")
+    req_id = payload.get("request_id")
+    if event_name == "stage_update":
+        st = payload.get("stage", "")
+        status = payload.get("status", "")
+        detail = payload.get("detail", "")
+        badge = "SYS"
+        if st == "routing":
+            badge = "FAST" if "FAST_PATH" in detail else ("ARTEMIS" if "ARTEMIS" in detail else "SYS")
+        elif st in {"adb_execution", "artemis_execution"}:
+            badge = "ERROR" if status in {"failed", "device_unavailable", "timed_out"} else ("FAST" if st == "adb_execution" else "ARTEMIS")
+        elif st == "confirmation":
+            badge = "CONFIRM"
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": badge,
+            "line": f"[{st}] ({status}) {detail}",
+            "timestamp": ts,
+        })
+    elif event_name == "voice_state":
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "STT" if payload.get("state") in {"LISTENING", "SPEECH_DETECTED", "RECORDING", "ENDPOINT_DETECTED", "TRANSCRIBING"} else "SYS",
+            "line": f"[VoiceState] {payload.get('from_state')} -> {payload.get('state')} ({payload.get('detail', '')})",
+            "timestamp": ts,
+        })
+    elif event_name == "tts_status":
+        st = payload.get("status", "")
+        if st in {"speaking", "tts_failed"}:
+            socketio.emit("log_event", {
+                "request_id": req_id,
+                "type": "ERROR" if st == "tts_failed" else "TTS",
+                "line": f"[TTS:{st}] {payload.get('error') or payload.get('text', '')}",
+                "timestamp": ts,
+            })
+    elif event_name == "task_progress":
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "ARTEMIS",
+            "line": f"[Progress Step {payload.get('step')}] {payload.get('detail', '')}",
+            "timestamp": ts,
+        })
+    elif event_name == "task_plan_update":
+        plan = payload.get("plan") or payload
+        if isinstance(plan, dict) and plan.get("task_id"):
+            global _last_multitask_plan
+            _last_multitask_plan = plan
+            st = plan.get("state", "")
+            if st in {"PLANNING", "WAITING_FOR_USER", "COMPLETED", "PARTIAL_COMPLETION", "FAILED", "CANCELLED"}:
+                socketio.emit("log_event", {
+                    "request_id": req_id or plan.get("task_id"),
+                    "type": "SYS" if st in {"PLANNING", "COMPLETED"} else ("CONFIRM" if st == "WAITING_FOR_USER" else "ERROR"),
+                    "line": f"[Multitask:{st}] {plan.get('execution_route')} | {len(plan.get('completed_steps') or [])}/{plan.get('total_planned_steps', 0)} steps | TTS={plan.get('tts_status', 'PENDING')}",
+                    "timestamp": ts,
+                })
+
+
+_last_multitask_plan: dict | None = None
+
+
+pipeline = DhwaniPipeline()
+voice_session = VoiceSessionManager(pipeline=pipeline, emit_event=_emit_pipeline_event)
+
 
 def get_connected_devices() -> list:
-    """Discover all connected ADB devices and emulators."""
-    devices = []
-    try:
-        env = os.environ.copy()
-        env["ANDROID_USER_HOME"] = str(WORKSPACE_DIR / ".android")
-        res = subprocess.run([ADB_BIN, "devices", "-l"], capture_output=True, text=True, check=False, env=env, timeout=3)
-        for line in res.stdout.splitlines()[1:]:
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "device":
-                serial = parts[0]
-                model = "Android Device"
-                for p in parts[2:]:
-                    if p.startswith("model:"):
-                        model = p.split(":", 1)[1].replace("_", " ")
-                is_emu = serial.startswith("emulator-")
-                devices.append({
-                    "serial": serial,
-                    "model": model,
-                    "is_emulator": is_emu,
-                    "label": f"{'🖥️ Emulator' if is_emu else '📱 Device'} ({serial} • {model})"
-                })
-    except Exception:
-        pass
-    return devices
+    """Discover all connected ADB devices and emulators (all states)."""
+    return pipeline.adb.discover_devices().devices
+
 
 def get_default_device() -> str:
-    env_target = os.getenv("TARGET_DEVICE_SERIAL")
+    env_target = (os.getenv("TARGET_DEVICE_SERIAL") or "").strip()
     if env_target:
         return env_target
-    devs = get_connected_devices()
-    for d in devs:
-        if d.get("is_emulator"):
-            return d["serial"]
-    if devs:
-        return devs[0]["serial"]
-    return "emulator-5554"
+    disc = pipeline.adb.discover_devices()
+    if len(disc.ready_devices) == 1:
+        return disc.ready_devices[0]["serial"]
+    return ""
+
 
 TARGET_DEVICE_SERIAL = get_default_device()
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = "artemis-neo-humanist-design-console-2026"
+app.config["SECRET_KEY"] = get_flask_secret_key()
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 execution_lock = threading.Lock()
@@ -115,25 +162,7 @@ current_process = None
 # ==============================================================================
 def load_memory_vault() -> dict:
     """Read structured user contacts and profile from user_memory.json."""
-    if not MEMORY_FILE.exists():
-        default_mem = {
-            "profile": {},
-            "contacts": {},
-            "addresses": {},
-            "notes": {},
-        }
-        try:
-            with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(default_mem, f, indent=2, ensure_ascii=False)
-            return default_mem
-        except Exception:
-            return default_mem
-
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        return {"error": str(e), "contacts": {}, "profile": {}}
+    return pipeline.memory.load()
 
 
 # ==============================================================================
@@ -1398,6 +1427,145 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: var(--ink-primary);
       flex: 1;
     }
+
+    /* Execution State & Diagnostics Panel */
+    .state-pill {
+      font-size: 11px;
+      font-weight: 800;
+      padding: 4px 12px;
+      border-radius: 9999px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: #F1F5F9;
+      color: #475569;
+    }
+    .state-pill.idle       { background: #F1F5F9; color: #475569; }
+    .state-pill.processing { background: #EFF6FF; color: #2563EB; }
+    .state-pill.executing  { background: #FEF3C7; color: #B45309; }
+    .state-pill.completed  { background: #DCFCE7; color: #15803D; }
+    .state-pill.failed     { background: #FEE2E2; color: #DC2626; }
+    .state-pill.cancelled  { background: #F1F5F9; color: #64748B; }
+    .state-pill.waiting    { background: #FEF3C7; color: #D97706; }
+
+    .device-alert {
+      display: none;
+      padding: 8px 14px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #FEF3C7;
+      color: #92400E;
+      border: 1px solid #FDE68A;
+    }
+    .device-alert.error {
+      background: #FEE2E2;
+      color: #991B1B;
+      border-color: #FECACA;
+    }
+
+    .diag-card {
+      background: #F8FAFC;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .diag-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+    }
+    .diag-kv {
+      background: #FFFFFF;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .diag-k {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--ink-tertiary);
+      margin-bottom: 2px;
+    }
+    .diag-v {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      font-family: 'JetBrains Mono', monospace;
+      word-break: break-word;
+    }
+    .diag-stages {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .diag-stages th, .diag-stages td {
+      text-align: left;
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .diag-stages th {
+      color: var(--ink-tertiary);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+
+    .multitask-card {
+      background: #FFFFFF;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 14px 16px;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+    }
+    .multitask-card.visible {
+      display: flex;
+    }
+    .mt-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .mt-title {
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--ink-primary);
+    }
+    .mt-state-badge {
+      padding: 3px 10px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: 800;
+      font-family: 'JetBrains Mono', monospace;
+      background: #EFF6FF;
+      color: #1D4ED8;
+      border: 1px solid #BFDBFE;
+    }
+    .mt-state-badge.COMPLETED { background: #DCFCE7; color: #166534; border-color: #BBF7D0; }
+    .mt-state-badge.PARTIAL_COMPLETION, .mt-state-badge.WAITING_FOR_USER { background: #FEF3C7; color: #92400E; border-color: #FDE68A; }
+    .mt-state-badge.FAILED, .mt-state-badge.CANCELLED { background: #FEE2E2; color: #991B1B; border-color: #FECACA; }
+    .mt-step-badge {
+      padding: 2px 7px;
+      border-radius: 9999px;
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-block;
+    }
+    .mt-step-badge.COMPLETED { background: #DCFCE7; color: #166534; }
+    .mt-step-badge.RUNNING { background: #DBEAFE; color: #1E40AF; }
+    .mt-step-badge.WAITING_FOR_USER { background: #FEF3C7; color: #92400E; }
+    .mt-step-badge.FAILED { background: #FEE2E2; color: #991B1B; }
+    .mt-step-badge.PENDING, .mt-step-badge.SKIPPED, .mt-step-badge.CANCELLED { background: #F1F5F9; color: #475569; }
   </style>
 </head>
 <body>
@@ -1410,32 +1578,51 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="brand-logo-disc">🎙️</div>
         <span>Dhwani</span>
         <div class="device-badge" style="padding: 2px 10px;">
-          <div class="pulse-dot"></div>
+          <div id="devicePulseDot" class="pulse-dot"></div>
           <select id="deviceSelector" style="background: transparent; border: none; font-size: 11px; font-weight: 700; color: #1E293B; cursor: pointer; outline: none;">
-            <option value="emulator-5554">🖥️ Emulator (emulator-5554)</option>
-            <option value="RZGL52YX8DD">📱 Physical Phone</option>
+            <option value="">Scanning ADB devices...</option>
           </select>
+          <button id="btnRefreshDevices" type="button" title="Refresh ADB devices" style="background:none;border:none;cursor:pointer;font-size:12px;color:#475569;">↻</button>
         </div>
       </div>
 
       <div class="header-pills">
-        <div id="voiceStopBadge" class="status-pill green" title="Voice Barge-In: Say 'Stop' or 'Cancel' at any time to halt task">🎙️ Voice Stop: Active</div>
-        <div class="status-pill blue">Prisma v3.0 STT</div>
-        <div class="status-pill amber">OpenRouter 2.5 Flash</div>
+        <div id="execStatePill" class="state-pill idle">Idle</div>
+        <div id="voiceStateBadge" class="status-pill blue">Mic: IDLE</div>
+        <div id="ttsStatusBadge" class="status-pill amber">TTS: Ready</div>
       </div>
     </header>
+
+    <div id="deviceAlert" class="device-alert"></div>
 
     <!-- PAN-INDIAN LANGUAGE & TIMBRE VOICE SELECTORS -->
     <div class="selectors-wrapper">
       <div class="lang-bar">
         <span class="lang-label">Language:</span>
-        <button class="lang-pill active" data-lang="en-IN">English EN</button>
+        <button class="lang-pill active" data-lang="auto">Auto Detect</button>
+        <button class="lang-pill" data-lang="en-IN">English EN</button>
         <button class="lang-pill" data-lang="te-IN">తెలుగు TE</button>
+        <button class="lang-pill" data-lang="hi-IN">हिन्दी HI</button>
         <button class="lang-pill" data-lang="ta-IN">தமிழ் TA</button>
         <button class="lang-pill" data-lang="kn-IN">ಕನ್ನಡ KN</button>
-        <button class="lang-pill" data-lang="hi-IN">हिन्दी HI</button>
+        <button class="lang-pill" data-lang="ml-IN">മലയാളം ML</button>
+        <button class="lang-pill" data-lang="bn-IN">বাংলা BN</button>
         <button class="lang-pill" data-lang="mr-IN">मराठी MR</button>
-        <button class="lang-pill" data-lang="or-IN">ଓଡ଼ିଆ OR</button>
+        <button class="lang-pill" data-lang="gu-IN">ગુજરાતી GU</button>
+        <button class="lang-pill" data-lang="pa-IN">ਪੰਜਾਬੀ PA</button>
+      </div>
+
+      <div class="voice-bar" style="flex-wrap:wrap; width:100%;">
+        <span class="voice-label">Audio &amp; Voice:</span>
+        <select id="micSelector" title="Microphone Input Device" style="max-width:190px; font-size:11px; padding:4px 8px; border-radius:9999px; border:1px solid #E2E8F0; background:#FFF;">
+          <option value="">Default Microphone</option>
+        </select>
+        <select id="speakerSelector" title="Speaker Output Device" style="max-width:190px; font-size:11px; padding:4px 8px; border-radius:9999px; border:1px solid #E2E8F0; background:#FFF;">
+          <option value="">Default Speaker</option>
+        </select>
+        <label style="display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:700; color:#475569; cursor:pointer; padding:4px 8px;">
+          <input type="checkbox" id="chkVoiceResponses" checked> Voice Responses
+        </label>
       </div>
 
       <div class="voice-bar">
@@ -1531,23 +1718,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <!-- Transmitter & Manual Prompt Bar -->
       <div class="transmitter-row">
         <div class="tactile-toggle-wrap">
-          <!-- Oversized Pill Toggle Switch -->
-          <div id="pillTransmitter" class="pill-transmitter" title="Click to Speak / Click to Stop [Space]">
+          <!-- One-Shot Voice Toggle Switch -->
+          <div id="pillTransmitter" class="pill-transmitter" title="Click to toggle Voice ON / OFF [Space]">
             <div class="pill-thumb">🎙️</div>
-            <div id="pillLabel" class="pill-label">Push to Talk [Space]</div>
+            <div id="pillLabel" class="pill-label">Voice: OFF [Space]</div>
           </div>
 
-          <!-- Tactile Stop / Cancel Button -->
-          <button id="btnStopTask" class="btn-stop-task" title="Stop recording or cancel active task [Esc]">
+          <!-- Separate Cancel Processing / Execution Control -->
+          <button id="btnStopTask" class="btn-stop-task" title="Cancel active STT, execution, or TTS processing [Esc]">
             <span class="stop-icon">⏹</span>
-            <span>Stop [Esc]</span>
+            <span>Cancel Processing [Esc]</span>
           </button>
 
-          <!-- Always-On Vinda Mode Toggle -->
-          <button id="btnAlwaysListen" class="btn-always-listen" title="Continuous Listening: Only reacts when you say 'Vinda'">
-            <span class="vinda-icon">⚡</span>
-            <span id="alwaysListenLabel">Always On: Vinda</span>
-          </button>
+          <div id="combinedVoiceStatus" class="status-pill blue" style="font-size:12px;">
+            Voice: OFF | Status: IDLE
+          </div>
 
           <!-- Soundwave Equalizer -->
           <div id="soundwave" class="soundwave-cluster">
@@ -1576,6 +1761,52 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="action-pill pill-amber" data-prompt="turn on flashlight">🔦 Torch</div>
         <div class="action-pill pill-cyan" data-prompt="home">🏠 Home</div>
         <div class="action-pill pill-purple" data-prompt="back">🔙 Back</div>
+      </div>
+
+      <!-- Live Multitask Orchestration & Verification Monitor -->
+      <div id="multitaskCard" class="multitask-card">
+        <div class="mt-header">
+          <div class="mt-title">🧩 Live Multitask Execution Monitor</div>
+          <span id="mtStateBadge" class="mt-state-badge PLANNING">PLANNING</span>
+        </div>
+        <div class="diag-grid">
+          <div class="diag-kv"><div class="diag-k">Task ID</div><div id="mtTaskId" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Command</div><div id="mtCommand" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Route Mode</div><div id="mtRoute" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Step Progress</div><div id="mtStepSummary" class="diag-v">0 / 0</div></div>
+          <div class="diag-kv"><div class="diag-k">Current Step</div><div id="mtCurrentStep" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">TTS Status</div><div id="mtTtsStatus" class="diag-v">PENDING</div></div>
+          <div class="diag-kv"><div class="diag-k">Verification</div><div id="mtVerification" class="diag-v">Pending...</div></div>
+          <div class="diag-kv"><div class="diag-k">Total Task Time</div><div id="mtTotalTime" class="diag-v">--</div></div>
+        </div>
+        <div id="mtConfirmNote" style="display:none; padding:6px 10px; border-radius:8px; background:#FEF3C7; color:#92400E; font-size:12px; font-weight:700;"></div>
+        <table class="diag-stages">
+          <thead>
+            <tr><th>#</th><th>Step</th><th>Route</th><th>Status</th><th>Duration</th><th>Verification Evidence</th></tr>
+          </thead>
+          <tbody id="mtStepsBody"></tbody>
+        </table>
+        <div class="diag-kv"><div class="diag-k">Final Outcome</div><div id="mtFinalOutcome" class="diag-v">--</div></div>
+      </div>
+
+      <!-- Stage-by-Stage Execution Trace & Diagnostics -->
+      <div id="diagCard" class="diag-card">
+        <div class="diag-grid">
+          <div class="diag-kv"><div class="diag-k">Request ID</div><div id="diagReqId" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Detected Language</div><div id="diagLang" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Normalized Command</div><div id="diagNorm" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Intent &amp; Entities</div><div id="diagIntent" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Execution Route</div><div id="diagRoute" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Execution Outcome</div><div id="diagOutcome" class="diag-v">--</div></div>
+        </div>
+        <table class="diag-stages">
+          <thead>
+            <tr><th>Stage</th><th>Status</th><th>Detail</th><th>Duration</th></tr>
+          </thead>
+          <tbody id="diagStagesBody">
+            <tr><td colspan="4" style="color: #94A3B8;">Submit a command to inspect stage-by-stage trace.</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -1637,10 +1868,165 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const socket = io();
 
     // State Variables
-    let currentLanguage = 'en-IN';
+    let currentLanguage = 'auto';
     let currentVoice = 'Lakshmi';
     let isTransmitting = false;
+    let activeRequestId = null;
     let currentAckAudio = null;
+
+    const execStatePill = document.getElementById('execStatePill');
+    const deviceAlert = document.getElementById('deviceAlert');
+    const devicePulseDot = document.getElementById('devicePulseDot');
+    const btnRefreshDevices = document.getElementById('btnRefreshDevices');
+
+    function setExecState(state, label) {
+      if (!execStatePill) return;
+      const clsMap = {
+        idle: 'idle',
+        processing: 'processing',
+        executing: 'executing',
+        completed: 'completed',
+        failed: 'failed',
+        cancelled: 'cancelled',
+        waiting_for_confirmation: 'waiting',
+        clarification_needed: 'waiting',
+        unsupported: 'failed'
+      };
+      execStatePill.className = 'state-pill ' + (clsMap[state] || 'idle');
+      execStatePill.textContent = label || state.replace(/_/g, ' ');
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+
+    function resetDiagnostics(reqId, originalText) {
+      document.getElementById('diagReqId').textContent = reqId || '--';
+      document.getElementById('diagLang').textContent = 'Detecting...';
+      document.getElementById('diagNorm').textContent = originalText || '--';
+      document.getElementById('diagIntent').textContent = '--';
+      document.getElementById('diagRoute').textContent = '--';
+      document.getElementById('diagOutcome').textContent = 'Pending...';
+      document.getElementById('diagStagesBody').innerHTML = '';
+      const mtCard = document.getElementById('multitaskCard');
+      if (mtCard) mtCard.classList.remove('visible');
+    }
+
+    function renderMultitaskPlan(plan) {
+      if (!plan) return;
+      const card = document.getElementById('multitaskCard');
+      if (!card) return;
+      card.classList.add('visible');
+
+      const state = String(plan.state || 'PLANNING').toUpperCase();
+      const badge = document.getElementById('mtStateBadge');
+      if (badge) {
+        badge.className = 'mt-state-badge ' + state;
+        badge.textContent = state;
+      }
+      document.getElementById('mtTaskId').textContent = plan.task_id || '--';
+      document.getElementById('mtCommand').textContent = plan.original_command || '--';
+      document.getElementById('mtRoute').textContent = plan.execution_route || '--';
+      const total = plan.total_planned_steps || (plan.steps ? plan.steps.length : 0);
+      const doneCnt = (plan.completed_steps || []).length;
+      const failCnt = (plan.failed_steps || []).length;
+      document.getElementById('mtStepSummary').textContent =
+        `${doneCnt} done` + (failCnt ? ` / ${failCnt} failed` : '') + ` of ${total} planned`;
+
+      let curLabel = '--';
+      if (plan.current_step_id && Array.isArray(plan.steps)) {
+        const cur = plan.steps.find(s => s.step_id === plan.current_step_id);
+        if (cur) curLabel = `Step ${cur.step_id}: ${cur.title}`;
+      } else if (state === 'VERIFYING') {
+        curLabel = 'Verifying outcome...';
+      }
+      document.getElementById('mtCurrentStep').textContent = curLabel;
+      document.getElementById('mtTtsStatus').textContent = plan.tts_status || 'PENDING';
+      document.getElementById('mtVerification').textContent = plan.verification_result || 'Pending...';
+      document.getElementById('mtTotalTime').textContent =
+        plan.total_duration_ms ? `${Math.round(plan.total_duration_ms)} ms` : 'Running...';
+      document.getElementById('mtFinalOutcome').textContent = plan.final_outcome || '--';
+
+      const cNote = document.getElementById('mtConfirmNote');
+      if (cNote) {
+        if (plan.waiting_for_confirmation && plan.confirmation_question) {
+          cNote.style.display = 'block';
+          cNote.textContent = '⚠ Waiting for confirmation: ' + plan.confirmation_question;
+        } else {
+          cNote.style.display = 'none';
+        }
+      }
+
+      const tbody = document.getElementById('mtStepsBody');
+      if (tbody && Array.isArray(plan.steps)) {
+        tbody.innerHTML = '';
+        plan.steps.forEach(s => {
+          const tr = document.createElement('tr');
+          const dur = s.duration_ms ? `${Math.round(s.duration_ms)} ms` : '--';
+          const ev = s.verification_evidence || s.result || '--';
+          const st = String(s.status || 'PENDING').toUpperCase();
+          tr.innerHTML =
+            `<td>${escapeHtml(s.step_id)}</td>` +
+            `<td>${escapeHtml(s.title)}</td>` +
+            `<td>${escapeHtml(s.route)}</td>` +
+            `<td><span class="mt-step-badge ${escapeHtml(st)}">${escapeHtml(st)}</span></td>` +
+            `<td>${escapeHtml(dur)}</td>` +
+            `<td>${escapeHtml(ev)}</td>`;
+          tbody.appendChild(tr);
+        });
+      }
+    }
+
+    function appendStageRow(stage) {
+      const tbody = document.getElementById('diagStagesBody');
+      if (!tbody) return;
+      const tr = document.createElement('tr');
+      const dur = stage.duration_ms !== undefined ? `${stage.duration_ms} ms` : '--';
+      tr.innerHTML = `<td>${escapeHtml(stage.stage)}</td><td>${escapeHtml(stage.status)}</td><td>${escapeHtml(stage.detail)}</td><td>${escapeHtml(dur)}</td>`;
+      tbody.appendChild(tr);
+    }
+
+    function renderCommandResult(res) {
+      if (!res) return;
+      if (res.request_id) document.getElementById('diagReqId').textContent = res.request_id;
+      if (res.detected_language) {
+        const dl = res.detected_language;
+        document.getElementById('diagLang').textContent = `${dl.mixture_label || dl.primary_language} (${Math.round((dl.confidence || 0) * 100)}%)`;
+      }
+      if (res.normalized_text !== undefined) {
+        document.getElementById('diagNorm').textContent = res.normalized_text || '--';
+      }
+      if (res.intent) {
+        const entStr = Object.keys(res.intent.entities || {}).length ? ' ' + JSON.stringify(res.intent.entities) : '';
+        document.getElementById('diagIntent').textContent = `${res.intent.intent}${entStr}`;
+      }
+      if (res.execution_route) {
+        document.getElementById('diagRoute').textContent = res.hybrid_route ? `${res.execution_route} (${res.hybrid_route})` : res.execution_route;
+      }
+      document.getElementById('diagOutcome').textContent = `${(res.status || '').toUpperCase()}: ${res.message || ''}`;
+
+      if (res.task_plan) {
+        renderMultitaskPlan(res.task_plan);
+      }
+
+      if (Array.isArray(res.stages) && res.stages.length) {
+        const tbody = document.getElementById('diagStagesBody');
+        tbody.innerHTML = '';
+        res.stages.forEach(appendStageRow);
+      }
+
+      setExecState(res.status === 'partial' ? 'waiting_for_confirmation' : (res.status || 'idle'), res.status === 'partial' ? 'PARTIAL' : undefined);
+      if (res.status === 'waiting_for_confirmation') {
+        showConfirmation(res.message || 'Confirmation required. Proceed?');
+      }
+      if (res.status === 'completed') {
+        transcriptText.className = 'transcript-content';
+        transcriptText.textContent = `✔ ${res.message || 'Done'}`;
+      } else if (res.status === 'partial' || res.status === 'failed' || res.status === 'unsupported' || res.status === 'clarification_needed') {
+        transcriptText.className = 'transcript-content';
+        transcriptText.textContent = `⚠ ${res.message || 'Action could not complete'}`;
+      }
+    }
 
     // DOM References
     const pillTransmitter = document.getElementById('pillTransmitter');
@@ -1660,12 +2046,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const confirmQuestion = document.getElementById('confirmQuestion');
 
     const LANG_LABELS = {
+      'auto': 'Auto Detect',
       'en-IN': 'English',
       'te-IN': 'Telugu',
       'ta-IN': 'Tamil',
       'kn-IN': 'Kannada',
       'hi-IN': 'Hindi',
+      'ml-IN': 'Malayalam',
+      'bn-IN': 'Bengali',
       'mr-IN': 'Marathi',
+      'gu-IN': 'Gujarati',
+      'pa-IN': 'Punjabi',
       'or-IN': 'Odia'
     };
 
@@ -1673,6 +2064,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const activeVoiceInfo = document.getElementById('activeVoiceInfo');
       if (activeVoiceInfo) {
         activeVoiceInfo.textContent = `${currentVoice} (${LANG_LABELS[currentLanguage] || currentLanguage})`;
+      }
+      if (type === 'lang') {
+        return;
       }
 
       fetch(`/api/acknowledge?lang=${encodeURIComponent(currentLanguage)}&voice=${encodeURIComponent(currentVoice)}&type=${type}`)
@@ -1684,16 +2078,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             transcriptText.textContent = `"${data.text}"`;
 
             appendLog('TTS', `🔊 [${data.voice} // ${data.lang}]: "${data.text}"`);
-
-            if (data.audio_url) {
-              if (currentAckAudio) {
-                try { currentAckAudio.pause(); } catch(e) {}
-              }
-              currentAckAudio = new Audio(data.audio_url + '?t=' + Date.now());
-              currentAckAudio.play().catch(err => {
-                console.log('Browser audio playback handled:', err);
-              });
-            }
           }
         })
         .catch(err => {
@@ -1741,7 +2125,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function answerConfirmation(answer) {
       hideConfirmation();
-      executePrompt(answer);
+      setExecState('executing', 'Confirming...');
+      fetch('/api/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answer, async: true })
+      })
+      .then(async r => {
+        const data = await r.json();
+        if (!r.ok) {
+          throw new Error(data.message || `HTTP ${r.status}`);
+        }
+        if (data.status === 'initiated') {
+          appendLog('SYS', 'Confirmation approved — executing task...');
+          return;
+        }
+        renderCommandResult(data);
+        appendLog(data.status === 'completed' ? 'FAST' : 'SYS', data.message || 'Confirmation processed.');
+        resetTransmitter();
+      })
+      .catch(err => {
+        setExecState('failed', 'Failed');
+        appendLog('ERROR', 'Confirmation failed: ' + err.message);
+        resetTransmitter();
+      });
     }
 
     // Append log line with high-contrast pill badge
@@ -1861,149 +2268,300 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       .catch(err => appendLog('ERROR', 'Delete error: ' + err));
     }
 
-    let isAlwaysListening = false;
-    const btnAlwaysListen = document.getElementById('btnAlwaysListen');
-    const alwaysListenLabel = document.getElementById('alwaysListenLabel');
+    const micSelector = document.getElementById('micSelector');
+    const speakerSelector = document.getElementById('speakerSelector');
+    const chkVoiceResponses = document.getElementById('chkVoiceResponses');
+    const voiceStateBadge = document.getElementById('voiceStateBadge');
+    const ttsStatusBadge = document.getElementById('ttsStatusBadge');
+    const combinedVoiceStatus = document.getElementById('combinedVoiceStatus');
 
-    function toggleAlwaysListening() {
-      if (isAlwaysListening) {
-        stopTask();
+    let micActive = false;
+    let uiStatus = 'IDLE';
+    let toggleInFlight = false;
+
+    function updateCombinedVoiceUI(detailText) {
+      const micText = micActive ? 'ON' : 'OFF';
+      const statusText = detailText ? `${uiStatus} (${detailText})` : uiStatus;
+      if (combinedVoiceStatus) {
+        combinedVoiceStatus.textContent = `Voice: ${micText} | Status: ${statusText}`;
+      }
+      if (voiceStateBadge) {
+        voiceStateBadge.textContent = `Mic: ${micText} (${uiStatus})`;
+      }
+      if (micActive) {
+        pillTransmitter.classList.add('transmitting');
+        pillLabel.textContent = uiStatus === 'RECORDING' ? 'Voice: ON — Recording (Tap to Stop Mic)' : 'Voice: ON — Listening (Tap to Stop Mic)';
+        soundwave.classList.add('active');
       } else {
-        stopTask();
-        setTimeout(() => {
-          startAlwaysListening();
-        }, 300);
+        pillTransmitter.classList.remove('transmitting');
+        pillLabel.textContent = 'Voice: OFF [Space]';
+        soundwave.classList.remove('active');
+      }
+      const busyProcessing = ['PROCESSING', 'EXECUTING', 'VERIFYING', 'SPEAKING'].includes(uiStatus);
+      if (btnStopTask) {
+        if (micActive || busyProcessing || isTransmitting) {
+          btnStopTask.classList.add('active');
+        } else {
+          btnStopTask.classList.remove('active');
+        }
       }
     }
 
-    function startAlwaysListening() {
-      if (isTransmitting) return;
-      isTransmitting = true;
-      isAlwaysListening = true;
-
-      if (btnAlwaysListen) {
-        btnAlwaysListen.classList.add('active');
-        alwaysListenLabel.textContent = 'Active: Say "Vinda"';
-      }
-      pillTransmitter.classList.add('transmitting');
-      pillLabel.textContent = 'Listening for "Vinda"... (Tap to Stop)';
-      if (btnStopTask) btnStopTask.classList.add('active');
-      soundwave.classList.add('active');
-      transcriptBox.classList.add('active');
-      transcriptText.className = 'transcript-content';
-      transcriptText.textContent = `Always listening in ${currentLanguage}... Say "Vinda" to command! Ambient speech is filtered.`;
-
-      routeBadge.className = 'route-candy-tag';
-      routeBadge.innerHTML = '<span>🟢 Always On: Vinda</span>';
-
-      fetch(`/api/listen?continuous=1&lang=${encodeURIComponent(currentLanguage)}&voice=${encodeURIComponent(currentVoice)}`, { method: 'POST' })
+    function loadAudioDevices() {
+      fetch('/api/audio/devices')
         .then(r => r.json())
+        .then(data => {
+          if (micSelector && Array.isArray(data.inputs)) {
+            micSelector.innerHTML = '<option value="">Default Microphone</option>';
+            data.inputs.forEach(d => {
+              const opt = document.createElement('option');
+              opt.value = String(d.index);
+              opt.textContent = (d.is_default ? '★ ' : '') + d.name;
+              if (d.is_default) opt.selected = true;
+              micSelector.appendChild(opt);
+            });
+          }
+          if (speakerSelector && Array.isArray(data.outputs)) {
+            speakerSelector.innerHTML = '<option value="">Default Speaker</option>';
+            data.outputs.forEach(d => {
+              const opt = document.createElement('option');
+              opt.value = String(d.index);
+              opt.textContent = (d.is_default ? '★ ' : '') + d.name;
+              if (d.is_default) opt.selected = true;
+              speakerSelector.appendChild(opt);
+            });
+          }
+        })
+        .catch(console.error);
+    }
+    loadAudioDevices();
+
+    function _buildListenPayload() {
+      return {
+        lang: currentLanguage,
+        voice: currentVoice,
+        continuous: false,
+        device: deviceSelector ? deviceSelector.value : '',
+        input_device: micSelector ? micSelector.value : '',
+        output_device: speakerSelector ? speakerSelector.value : '',
+        voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true
+      };
+    }
+
+    function toggleVoice() {
+      if (toggleInFlight) return;
+      if (micActive) {
+        stopListeningOnly();
+        return;
+      }
+      const busyProcessing = ['PROCESSING', 'EXECUTING', 'VERIFYING', 'SPEAKING'].includes(uiStatus);
+      if (busyProcessing || isTransmitting) {
+        appendLog('ERROR', `Command is still in ${uiStatus}. Wait for IDLE or click Cancel Processing.`);
+        return;
+      }
+      startListening();
+    }
+
+    function stopListeningOnly() {
+      toggleInFlight = true;
+      appendLog('SYS', '🎙️ Manual Voice OFF requested — stopping microphone capture...');
+      fetch('/api/voice/stop', { method: 'POST' })
+        .then(async r => {
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.message || `HTTP ${r.status}`);
+          micActive = false;
+          if (data.ui_status) uiStatus = data.ui_status;
+          updateCombinedVoiceUI(data.message || '');
+        })
         .catch(err => {
-          appendLog('ERROR', 'Failed to engage always-listening: ' + err);
-          resetTransmitter();
+          appendLog('ERROR', 'Failed to stop microphone: ' + err.message);
+        })
+        .finally(() => {
+          toggleInFlight = false;
         });
     }
 
-    if (btnAlwaysListen) {
-      btnAlwaysListen.addEventListener('click', toggleAlwaysListening);
-    }
-
-    // Trigger Live Microphone Broadcast
+    // Trigger One-Shot Microphone Capture (Voice ON)
     function startListening() {
-      if (isTransmitting) return;
-      isTransmitting = true;
+      if (toggleInFlight || micActive || isTransmitting) return;
+      toggleInFlight = true;
+      micActive = true;
+      uiStatus = 'LISTENING';
+      updateCombinedVoiceUI('Waiting for speech...');
+      setExecState('processing', 'LISTENING');
 
-      pillTransmitter.classList.add('transmitting');
-      pillLabel.textContent = 'Listening... (Tap to Stop)';
-      if (btnStopTask) btnStopTask.classList.add('active');
-      soundwave.classList.add('active');
       transcriptBox.classList.add('active');
       transcriptText.className = 'transcript-content';
-      transcriptText.textContent = `Listening in ${currentLanguage}...`;
+      transcriptText.textContent = currentLanguage === 'auto'
+        ? 'Voice: ON | Listening (English/Auto — pick an Indian language pill for native speech)...'
+        : `Voice: ON | Listening (${currentLanguage})...`;
 
       routeBadge.className = 'route-candy-tag';
-      routeBadge.innerHTML = '<span>● Capturing</span>';
+      routeBadge.innerHTML = '<span>● One-Shot Capture</span>';
 
-      fetch(`/api/listen?lang=${encodeURIComponent(currentLanguage)}&voice=${encodeURIComponent(currentVoice)}`, { method: 'POST' })
-        .then(r => r.json())
+      fetch('/api/listen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(_buildListenPayload())
+      })
+        .then(async r => {
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.message || `HTTP ${r.status}`);
+          if (data.request_id) {
+            activeRequestId = data.request_id;
+            resetDiagnostics(data.request_id, '(listening...)');
+          }
+        })
         .catch(err => {
-          appendLog('ERROR', 'Failed to engage microphone: ' + err);
-          resetTransmitter();
+          isTransmitting = false;
+          micActive = false;
+          uiStatus = 'ERROR';
+          updateCombinedVoiceUI(err.message);
+          setExecState('failed', 'ERROR');
+          appendLog('ERROR', 'Failed to engage microphone: ' + err.message);
+        })
+        .finally(() => {
+          toggleInFlight = false;
         });
     }
 
-    // Trigger Prompt Simulation
-    function executePrompt(promptText) {
-      if (!promptText) return;
-      const lower = promptText.trim().toLowerCase();
+    // Trigger Text Command Execution with Request ID & Full Error Handling
+    function executePrompt(promptText, onAccepted) {
+      if (!promptText || !promptText.trim()) return;
+      const cleanPrompt = promptText.trim();
+      const lower = cleanPrompt.toLowerCase();
 
-      // Intercept STOP commands immediately!
-      if (/^(stop|cancel|abort|halt|pause|ఆపు|ఆపండి|రుకో|రోకో|நிறுத்து|नಿಲ್ಲಿಸು|थांबवा|exit|never\s*mind)$/i.test(lower)) {
+      // Intercept STOP / QUIT commands immediately!
+      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
         stopTask();
+        if (onAccepted) onAccepted();
         return;
       }
 
-      if (isTransmitting) return;
+      if (isTransmitting) {
+        appendLog('ERROR', 'A command is already executing. Wait for completion or click Stop.');
+        return;
+      }
+
+      const reqId = 'req-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      activeRequestId = reqId;
       isTransmitting = true;
+      hideConfirmation();
+      setExecState('processing', 'Processing...');
+      resetDiagnostics(reqId, cleanPrompt);
 
       pillTransmitter.classList.add('transmitting');
-      pillLabel.textContent = 'Running... (Tap to Stop)';
+      pillLabel.textContent = 'Processing... (Tap to Stop)';
       if (btnStopTask) btnStopTask.classList.add('active');
-      soundwave.classList.add('active');
       transcriptBox.classList.add('active');
       transcriptText.className = 'transcript-content';
-      transcriptText.textContent = `"${promptText}"`;
+      transcriptText.textContent = `"${cleanPrompt}"`;
 
-      fetch(`/api/simulate?prompt=${encodeURIComponent(promptText)}&lang=${encodeURIComponent(currentLanguage)}&voice=${encodeURIComponent(currentVoice)}`, { method: 'POST' })
-        .then(r => r.json())
+      const selectedDev = deviceSelector ? deviceSelector.value : '';
+      fetch('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: cleanPrompt,
+          lang: currentLanguage,
+          voice: currentVoice,
+          device: selectedDev,
+          request_id: reqId
+        })
+      })
+        .then(async r => {
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            throw new Error(data.message || `HTTP ${r.status}`);
+          }
+          if (onAccepted) onAccepted();
+          if (data.stages) {
+            renderCommandResult(data);
+            resetTransmitter();
+          }
+        })
         .catch(err => {
-          appendLog('ERROR', 'Execution failed: ' + err);
+          setExecState('failed', 'Failed');
+          document.getElementById('diagOutcome').textContent = 'FAILED: ' + err.message;
+          appendLog('ERROR', 'Execution rejected: ' + err.message);
           resetTransmitter();
         });
     }
 
-    // Stop / Abort Task
+    // Cancel Processing / Execution
     function stopTask() {
-      appendLog('SYS', '⏹ Stopping listening & active task...');
-      isAlwaysListening = false;
-      if (btnAlwaysListen) {
-        btnAlwaysListen.classList.remove('active');
-        alwaysListenLabel.textContent = 'Always On: Vinda';
-      }
+      appendLog('SYS', '⏹ Cancelling active processing / task...');
+      hideConfirmation();
+      micActive = false;
+      uiStatus = 'CANCELLED';
       resetTransmitter();
+      setExecState('cancelled', 'CANCELLED');
       routeBadge.className = 'route-candy-tag';
       routeBadge.textContent = '● Standby';
 
       fetch('/api/stop', { method: 'POST' })
         .then(r => r.json())
-        .then(data => {
+        .then(() => {
+          uiStatus = 'IDLE';
           resetTransmitter();
           routeBadge.className = 'route-candy-tag';
           routeBadge.textContent = '● Standby';
         })
         .catch(err => {
-          appendLog('ERROR', 'Stop request error: ' + err);
+          appendLog('ERROR', 'Cancel request error: ' + err);
           resetTransmitter();
         });
     }
 
     function resetTransmitter() {
       isTransmitting = false;
-      pillTransmitter.classList.remove('transmitting');
-      pillLabel.textContent = isAlwaysListening ? 'Listening for "Vinda"... (Tap to Stop)' : 'Push to Talk [Space]';
-      soundwave.classList.remove('active');
-      transcriptBox.classList.remove('active');
-      if (btnStopTask && !isAlwaysListening) btnStopTask.classList.remove('active');
+      micActive = false;
+      updateCombinedVoiceUI('');
     }
 
     // Device Selection Discovery & Switcher
     const deviceSelector = document.getElementById('deviceSelector');
+    function updateDeviceAlert(data) {
+      if (!deviceAlert) return;
+      if (!data || data.adb_available === false) {
+        deviceAlert.style.display = 'block';
+        deviceAlert.className = 'device-alert error';
+        deviceAlert.textContent = `⚠ ADB unavailable: ${(data && data.error) || 'Install Android platform-tools and add adb to PATH.'}`;
+        if (devicePulseDot) devicePulseDot.style.background = '#EF4444';
+        return;
+      }
+      if (!data.ready) {
+        deviceAlert.style.display = 'block';
+        deviceAlert.className = data.devices && data.devices.length ? 'device-alert' : 'device-alert error';
+        deviceAlert.textContent = `⚠ ${data.status_message || 'No ready Android device selected.'}`;
+        if (devicePulseDot) devicePulseDot.style.background = '#F59E0B';
+        return;
+      }
+      deviceAlert.style.display = 'none';
+      if (devicePulseDot) devicePulseDot.style.background = '#22C55E';
+    }
+
     function loadDevices() {
       fetch('/api/devices')
         .then(r => r.json())
         .then(data => {
-          if (!data || !data.devices || !deviceSelector) return;
+          updateDeviceAlert(data);
+          if (!data || !deviceSelector) return;
           deviceSelector.innerHTML = '';
+          if (!data.devices || data.devices.length === 0) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = 'No ADB devices attached';
+            deviceSelector.appendChild(opt);
+            return;
+          }
+          if (data.needs_selection) {
+            const promptOpt = document.createElement('option');
+            promptOpt.value = '';
+            promptOpt.textContent = 'Select target device...';
+            promptOpt.selected = true;
+            deviceSelector.appendChild(promptOpt);
+          }
           data.devices.forEach(d => {
             const opt = document.createElement('option');
             opt.value = d.serial;
@@ -2012,13 +2570,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             deviceSelector.appendChild(opt);
           });
         })
-        .catch(console.error);
+        .catch(err => {
+          updateDeviceAlert({ adb_available: false, error: err.message });
+        });
     }
     loadDevices();
+
+    if (btnRefreshDevices) {
+      btnRefreshDevices.addEventListener('click', loadDevices);
+    }
 
     if (deviceSelector) {
       deviceSelector.addEventListener('change', (e) => {
         const chosen = e.target.value;
+        if (!chosen) return;
         fetch('/api/device/set', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2026,7 +2591,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         })
         .then(r => r.json())
         .then(res => {
-          appendLog('SYS', `Target device changed to: ${chosen}`);
+          appendLog(res.ready ? 'SYS' : 'ERROR', `Target device ${chosen}: ${res.message || res.status}`);
+          loadDevices();
         })
         .catch(err => appendLog('ERROR', 'Failed to switch device: ' + err));
       });
@@ -2041,15 +2607,132 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     socket.on('disconnect', () => {
-      appendLog('ERROR', 'Telemetry stream lost.');
+      appendLog('ERROR', 'Telemetry stream lost. Attempting reconnect...');
     });
 
-    socket.on('tx_start', () => {
+    socket.on('tx_start', (data) => {
       isTransmitting = true;
+      setExecState('processing', 'Processing...');
       pillTransmitter.classList.add('transmitting');
-      pillLabel.textContent = 'Listening... (Tap to Stop)';
+      pillLabel.textContent = 'Processing... (Tap to Stop)';
       if (btnStopTask) btnStopTask.classList.add('active');
-      soundwave.classList.add('active');
+    });
+
+    socket.on('stage_update', (data) => {
+      if (!data) return;
+      if (activeRequestId && data.request_id && data.request_id !== activeRequestId) return;
+      appendStageRow(data);
+      if (data.stage === 'adb_execution' || data.stage === 'artemis_execution') {
+        setExecState('executing', 'Executing...');
+      }
+    });
+
+    socket.on('command_result', (data) => {
+      if (!data) return;
+      if (activeRequestId && data.request_id && data.request_id !== activeRequestId && !String(data.request_id).startsWith(activeRequestId)) return;
+      renderCommandResult(data);
+    });
+
+    function isStaleEvent(reqId) {
+      return !!(activeRequestId && reqId && reqId !== activeRequestId && !String(reqId).startsWith(activeRequestId));
+    }
+
+    socket.on('mic_state', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      micActive = !!data.mic_active;
+      if (data.ui_status) uiStatus = data.ui_status;
+      if (!micActive && uiStatus === 'PROCESSING') {
+        updateCombinedVoiceUI('Processing your command');
+      } else {
+        updateCombinedVoiceUI('');
+      }
+    });
+
+    socket.on('voice_lifecycle', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      if (data.mic_active !== undefined) micActive = !!data.mic_active;
+      if (data.ui_status) uiStatus = data.ui_status;
+      updateCombinedVoiceUI(data.detail || '');
+      if (uiStatus === 'PROCESSING') setExecState('processing', 'PROCESSING');
+      else if (uiStatus === 'EXECUTING' || uiStatus === 'VERIFYING') setExecState('executing', uiStatus);
+      else if (uiStatus === 'SPEAKING') setExecState('processing', 'SPEAKING');
+      else if (uiStatus === 'ERROR') setExecState('failed', 'ERROR');
+      else if (uiStatus === 'CANCELLED') setExecState('cancelled', 'CANCELLED');
+      else if (uiStatus === 'IDLE') setExecState('idle', 'IDLE');
+    });
+
+    socket.on('voice_error', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      if (data.request_id) document.getElementById('diagReqId').textContent = data.request_id;
+      const clsTag = data.failure_class ? ` [${data.failure_class}]` : '';
+      const errDetail = `[${data.failing_stage || 'error'}]${clsTag} ${data.error || 'Unknown error'}` + (data.audio_file ? ` (audio: ${data.audio_file})` : '');
+      document.getElementById('diagOutcome').textContent = errDetail;
+      appendLog('ERROR', `Request ${data.request_id || ''} failed at ${data.failing_stage}${clsTag}: ${data.error}`);
+    });
+
+    socket.on('voice_state', (data) => {
+      if (!data) return;
+      const st = data.state || 'IDLE';
+      if (data.request_id && st === 'LISTENING') {
+        activeRequestId = data.request_id;
+        resetDiagnostics(data.request_id, '(listening...)');
+      } else if (isStaleEvent(data.request_id)) {
+        return;
+      }
+      if (data.mic_active !== undefined) micActive = !!data.mic_active;
+      if (data.ui_status) uiStatus = data.ui_status;
+      updateCombinedVoiceUI(data.detail || '');
+    });
+
+    socket.on('tts_status', (data) => {
+      if (!data || !ttsStatusBadge || isStaleEvent(data.request_id)) return;
+      const st = data.status || 'idle';
+      ttsStatusBadge.textContent = st === 'tts_failed' ? 'TTS: Failed' : `TTS: ${st}`;
+      const mtTts = document.getElementById('mtTtsStatus');
+      if (mtTts) mtTts.textContent = st.toUpperCase();
+      if (st === 'tts_failed' && data.text) {
+        appendLog('TTS', `Voice output failed (${data.error || 'error'}). Text: "${data.text}"`);
+      }
+    });
+
+    socket.on('task_plan_update', (data) => {
+      if (!data) return;
+      const plan = data.plan || data;
+      if (!plan || isStaleEvent(plan.task_id || data.request_id)) return;
+      renderMultitaskPlan(plan);
+    });
+
+    socket.on('acknowledgement', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      appendLog('TTS', `[${data.language} // ${data.stage}] ${data.text}`);
+    });
+
+    socket.on('task_progress', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      transcriptText.className = 'transcript-content';
+      transcriptText.textContent = `Step ${data.step}: ${data.detail}`;
+    });
+
+    socket.on('vad_capture', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      const elVad = document.getElementById('latVad');
+      if (elVad && data.duration_s !== undefined) elVad.textContent = `${data.duration_s}s`;
+      if (data.peak_rms !== undefined || data.noise_floor_rms !== undefined) {
+        appendLog(
+          data.ok ? 'STT' : 'ERROR',
+          `🎙 Capture ${data.ok ? 'ready' : data.reason}: dur=${data.duration_s}s | peak=${data.peak_rms} RMS | floor=${data.noise_floor_rms} RMS`
+        );
+      }
+    });
+
+    socket.on('stt_result', (data) => {
+      if (!data || isStaleEvent(data.request_id)) return;
+      const elStt = document.getElementById('latStt');
+      if (elStt && data.latency_ms !== undefined) elStt.textContent = `${Math.round(data.latency_ms)}ms`;
+      if (!data.ok && data.error) {
+        transcriptText.className = 'transcript-content';
+        transcriptText.textContent = `⚠ ${data.error}`;
+      }
     });
 
     socket.on('log_event', (data) => {
@@ -2057,6 +2740,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     socket.on('ask_user_confirmation', (data) => {
+      setExecState('waiting_for_confirmation', 'Waiting for Confirmation');
       showConfirmation(data.question || 'Confirmation required. Proceed?');
     });
 
@@ -2068,10 +2752,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     socket.on('routing_state', (data) => {
       if (data.mode === 'FAST') {
         routeBadge.className = 'route-candy-tag fast';
-        routeBadge.textContent = '⚡ 12ms Fast ADB Intent';
+        routeBadge.textContent = '⚡ Fast ADB Intent';
+      } else if (data.mode === 'CLARIFY' || data.mode === 'UNSUPPORTED') {
+        routeBadge.className = 'route-candy-tag';
+        routeBadge.textContent = `⚠ ${data.mode}`;
       } else {
         routeBadge.className = 'route-candy-tag artemis';
-        routeBadge.textContent = '🤖 Artemis Flash Vision';
+        routeBadge.textContent = '🤖 Artemis Vision Agent';
       }
     });
 
@@ -2085,36 +2772,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     socket.on('tx_complete', (data) => {
-      if (data && data.stopped_by_user) {
-        isAlwaysListening = false;
-        if (btnAlwaysListen) {
-          btnAlwaysListen.classList.remove('active');
-          alwaysListenLabel.textContent = 'Always On: Vinda';
-        }
+      if (data && isStaleEvent(data.request_id)) return;
+      micActive = false;
+      isTransmitting = false;
+      if (data && data.ui_status) {
+        uiStatus = data.ui_status;
+      } else if (uiStatus !== 'ERROR' && uiStatus !== 'CANCELLED') {
+        uiStatus = 'IDLE';
       }
-      if (!isAlwaysListening) {
-        resetTransmitter();
-        routeBadge.className = 'route-candy-tag';
-        routeBadge.textContent = '● Standby';
-      } else {
-        pillLabel.textContent = 'Listening for "Vinda"... (Tap to Stop)';
-        routeBadge.className = 'route-candy-tag';
-        routeBadge.innerHTML = '<span>🟢 Always On: Vinda</span>';
+      const errDetail = (data && data.last_error && data.last_error.error && uiStatus === 'ERROR') ? data.last_error.error : '';
+      updateCombinedVoiceUI(errDetail);
+      if (data && data.status) {
+        setExecState(data.status === 'error' ? 'failed' : data.status);
       }
-    });
-
-    socket.on('wake_activated', (data) => {
+      if (data && data.latency_report && data.latency_report.bottleneck_stage) {
+        appendLog('SYS', `⏱ Bottleneck: ${data.latency_report.bottleneck_stage} (${data.latency_report.bottleneck_ms}ms)`);
+      }
       routeBadge.className = 'route-candy-tag';
-      routeBadge.innerHTML = '<span>✨ Vinda Activated</span>';
-      transcriptBox.classList.add('active');
-      transcriptText.className = 'transcript-content';
-      transcriptText.textContent = data.line || '✨ Trigger "Vinda" recognized!';
-    });
-
-    socket.on('wake_filtered', (data) => {
-      transcriptBox.classList.add('active');
-      transcriptText.className = 'transcript-content';
-      transcriptText.textContent = '🤫 Ambient conversation filtered (No "Vinda" trigger)';
+      routeBadge.textContent = '● Standby';
     });
 
     socket.on('task_stopped', (data) => {
@@ -2123,7 +2798,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     socket.on('telemetry_timing', (data) => {
-      if (!data) return;
+      if (!data || isStaleEvent(data.request_id)) return;
       const elVad = document.getElementById('latVad');
       const elStt = document.getElementById('latStt');
       const elRouter = document.getElementById('latRouter');
@@ -2145,13 +2820,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
-    // PTT Click & Mouse Events
+    // One-Shot Voice Toggle Click & Hotkeys
     pillTransmitter.addEventListener('click', () => {
-      if (isTransmitting || isAlwaysListening) {
-        stopTask();
-      } else {
-        startListening();
-      }
+      toggleVoice();
     });
 
     if (btnStopTask) {
@@ -2160,7 +2831,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
-    // Hotkey: Spacebar to Transmit / Escape to Stop
+    // Hotkey: Spacebar to Toggle Voice ON/OFF / Escape to Cancel Processing
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') {
         e.preventDefault();
@@ -2171,20 +2842,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (e.code === 'Space') {
         e.preventDefault();
-        if (isTransmitting) {
-          stopTask();
-        } else {
-          startListening();
-        }
+        toggleVoice();
       }
     });
 
-    // Prompt Input Run
+    // Prompt Input Run (only clear input once accepted)
     btnRunPrompt.addEventListener('click', () => {
       const val = promptInput.value.trim();
       if (val) {
-        executePrompt(val);
-        promptInput.value = '';
+        executePrompt(val, () => { promptInput.value = ''; });
       }
     });
 
@@ -2192,8 +2858,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (e.key === 'Enter') {
         const val = promptInput.value.trim();
         if (val) {
-          executePrompt(val);
-          promptInput.value = '';
+          executePrompt(val, () => { promptInput.value = ''; });
         }
       }
     });
@@ -2236,14 +2901,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       btnSyncMemory.addEventListener('click', () => {
         btnSyncMemory.textContent = 'Syncing...';
         fetch('/api/contacts/sync', { method: 'POST' })
-          .then(r => r.json())
-          .then(data => {
+          .then(async r => {
+            const data = await r.json().catch(() => ({}));
             btnSyncMemory.textContent = '↻ Sync';
+            if (!r.ok || data.status === 'error') {
+              appendLog('ERROR', data.message || `Contact sync failed (HTTP ${r.status}).`);
+              return;
+            }
             renderContacts({ contacts: data.contacts });
-            appendLog('SYS', `Synced contacts with device.`);
+            appendLog('SYS', data.message || 'Synced contacts with device.');
           })
-          .catch(() => {
+          .catch(err => {
             btnSyncMemory.textContent = '↻ Sync';
+            appendLog('ERROR', 'Contact sync error: ' + err);
           });
       });
     }
@@ -2264,9 +2934,97 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 # ==============================================================================
 # REST API Endpoints
 # ==============================================================================
+def _emit_pipeline_event_compat_removed():
+    pass
+
+
+def _execute_text_request_worker(prompt: str, lang: str, device: str, req_id: str, confirmed: bool):
+    """Execute text command through DhwaniPipeline and emit Socket.IO telemetry."""
+    socketio.emit("tx_start", {
+        "request_id": req_id,
+        "mode": "TEXT",
+        "state": "processing",
+    })
+    try:
+        result = pipeline.process_command(
+            text=prompt,
+            selected_device=device or None,
+            language_hint=lang,
+            request_id=req_id,
+            confirmed=confirmed,
+            emit_event=_emit_pipeline_event,
+        )
+    except Exception as exc:
+        result = {
+            "request_id": req_id,
+            "status": "failed",
+            "original_text": prompt,
+            "message": f"Internal processing error: {sanitize_diagnostic_text(str(exc))}",
+            "stages": [],
+            "timings_ms": {},
+        }
+
+    timings = result.get("timings_ms", {})
+    router_ms = float(timings.get("language_detection", 0.0)) + float(timings.get("normalization", 0.0)) + float(timings.get("intent_extraction", 0.0))
+    exec_ms = float(timings.get("adb_execution", timings.get("artemis_execution", 0.0)))
+    total_ms = float(timings.get("total", 0.0))
+    socketio.emit("telemetry_timing", {
+        "request_id": req_id,
+        "vad": "0.00s (text)",
+        "stt": "0ms (text)",
+        "router": f"{router_ms:.1f}ms",
+        "exec": f"{exec_ms:.0f}ms",
+        "tts": "0ms (text)",
+        "total": f"{total_ms:.0f}ms",
+    })
+    if isinstance(result.get("task_plan"), dict):
+        result["task_plan"]["tts_status"] = "SKIPPED"
+        socketio.emit("task_plan_update", {"request_id": req_id, "plan": result["task_plan"]})
+    socketio.emit("command_result", result)
+    socketio.emit("tx_complete", {
+        "request_id": req_id,
+        "status": result.get("status"),
+        "stopped_by_user": result.get("status") == "cancelled",
+    })
+
+
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/api/health", methods=["GET"])
+def api_health():
+    disc = pipeline.adb.discover_devices()
+    return jsonify({
+        "status": "ok",
+        "adb_available": disc.adb_available,
+        "adb_error": disc.error,
+        "active_device": TARGET_DEVICE_SERIAL,
+        "ready_devices": len(disc.ready_devices),
+        "total_devices": len(disc.devices),
+        "busy": pipeline.is_busy() or execution_lock.locked() or voice_session.is_active(),
+        "pending_confirmation": pipeline.pending.get() is not None,
+        "voice_state": voice_session.state_machine.state.value,
+    })
+
+
+@app.route("/api/multitask/status", methods=["GET"])
+def api_multitask_status():
+    """Return latest structured multitask plan snapshot."""
+    return jsonify({"plan": _last_multitask_plan})
+
+
+@app.route("/api/audio/devices", methods=["GET"])
+def api_audio_devices():
+    """Return available host audio input (microphone) and output (speaker) devices."""
+    return jsonify(AudioManager.list_devices())
+
+
+@app.route("/api/voice/status", methods=["GET"])
+def api_voice_status():
+    """Return centralized VoiceStateMachine and TTS status."""
+    return jsonify(voice_session.get_status())
 
 
 @app.route("/api/memory", methods=["GET"])
@@ -2283,13 +3041,7 @@ def api_add_contact():
     if not name or not phone:
         return jsonify({"status": "error", "message": "Name and phone are required"}), 400
 
-    mem = load_memory_vault()
-    if "contacts" not in mem:
-        mem["contacts"] = {}
-
-    mem["contacts"][name] = {"phone": phone}
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(mem, f, indent=2, ensure_ascii=False)
+    mem = pipeline.memory.save_contact(name, phone)
     socketio.emit("memory_updated", mem)
     return jsonify({"status": "added", "contacts": mem.get("contacts", {})})
 
@@ -2302,11 +3054,8 @@ def api_delete_contact():
     if not name:
         return jsonify({"status": "error", "message": "Name is required"}), 400
 
-    mem = load_memory_vault()
-    if "contacts" in mem and name in mem["contacts"]:
-        del mem["contacts"][name]
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(mem, f, indent=2, ensure_ascii=False)
+    deleted, mem = pipeline.memory.delete_contact(name)
+    if deleted:
         socketio.emit("memory_updated", mem)
         return jsonify({"status": "deleted", "contacts": mem.get("contacts", {})})
 
@@ -2316,103 +3065,185 @@ def api_delete_contact():
 @app.route("/api/contacts/sync", methods=["GET", "POST"])
 def api_sync_contacts():
     """Syncs live device contacts via ADB and merges into user_memory.json."""
-    mem = load_memory_vault()
-    if "contacts" not in mem:
-        mem["contacts"] = {}
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(TARGET_DEVICE_SERIAL)
+    if not dev_ok or not target_serial:
+        return jsonify({"status": "error", "message": dev_msg, "contacts": load_memory_vault().get("contacts", {})}), 400
 
-    try:
-        env = os.environ.copy()
-        env["ANDROID_USER_HOME"] = str(WORKSPACE_DIR / ".android")
-        res = subprocess.run(
-            [ADB_BIN, "-s", TARGET_DEVICE_SERIAL, "shell", "content", "query", "--uri", "content://com.android.contacts/data/phones", "--projection", "display_name:data1"],
-            capture_output=True, text=True, check=False, env=env, timeout=5
-        )
-        if res.returncode == 0 and res.stdout:
-            added = 0
-            for line in res.stdout.splitlines():
-                m = re.search(r"display_name=(.*?),\s*data1=(.*)", line.strip())
-                if m:
-                    d_name = m.group(1).strip()
-                    d_phone = m.group(2).strip()
-                    if d_name and d_phone:
-                        clean_k = d_name.lower().strip()
-                        if clean_k not in mem["contacts"]:
-                            mem["contacts"][clean_k] = {"phone": d_phone}
-                            added += 1
+    ok, fetched, msg = pipeline.adb.sync_contacts(target_serial)
+    if not ok:
+        return jsonify({"status": "error", "message": msg, "contacts": load_memory_vault().get("contacts", {})}), 502
 
-            with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(mem, f, indent=2, ensure_ascii=False)
-            socketio.emit("memory_updated", mem)
-            print(f"[Sync] Added {added} new contacts from phone.")
-    except Exception as e:
-        print(f"[Sync] Error syncing contacts: {e}")
-
-    return jsonify({"status": "synced", "contacts": mem.get("contacts", {})})
+    added, mem = pipeline.memory.merge_contacts(fetched)
+    socketio.emit("memory_updated", mem)
+    return jsonify({"status": "synced", "added": added, "message": msg, "contacts": mem.get("contacts", {})})
 
 
 @app.route("/api/listen", methods=["POST"])
 def api_listen():
-    """Trigger microphone audio recording and pipeline execution with language & voice selection."""
-    if execution_lock.locked():
-        return jsonify({"status": "busy", "message": "Pipeline already active"}), 429
+    """Start One-Shot Voice Capture (Voice ON -> 1 Utterance -> Endpoint -> Voice OFF -> Process)."""
+    voice_session.pipeline = pipeline
+    if voice_session.is_active() or voice_session._mic_active or pipeline.is_busy() or execution_lock.locked():
+        return jsonify({
+            "status": "busy",
+            "mic_active": voice_session._mic_active,
+            "ui_status": voice_session._ui_status,
+            "message": "Voice or command pipeline is already active.",
+        }), 429
 
-    lang = request.args.get("lang") or "en-IN"
-    voice = request.args.get("voice") or "Lakshmi"
-    continuous = request.args.get("continuous") in ["1", "true", True]
-    if request.is_json:
-        payload = request.get_json(silent=True) or {}
-        lang = payload.get("lang") or lang
-        voice = payload.get("voice") or voice
-        continuous = payload.get("continuous", continuous)
+    payload = request.get_json(silent=True) or {} if request.is_json else {}
+    lang = request.args.get("lang") or payload.get("lang") or "en-IN"
+    voice = request.args.get("voice") or payload.get("voice") or "Lakshmi"
+    device = request.args.get("device") or payload.get("device") or TARGET_DEVICE_SERIAL
+    input_dev = payload.get("input_device")
+    output_dev = payload.get("output_device")
+    voice_responses = payload.get("voice_responses_enabled", True)
 
-    cmd_args = ["--lang", lang, "--voice", voice]
-    mode_name = f"LIVE_MIC_{lang}_{voice}"
-    if continuous:
-        cmd_args.extend(["--continuous", "--wake-word", "vinda", "--require-wake-word"])
-        mode_name = f"ALWAYS_ON_{lang}_{voice}"
-
-    thread = threading.Thread(
-        target=run_voice_commander_streaming,
-        args=(cmd_args, mode_name),
-        daemon=True
+    started, msg = voice_session.start_session(
+        lang=lang,
+        voice=voice,
+        selected_device=device or None,
+        continuous=False,
+        input_device=input_dev,
+        output_device=output_dev,
+        voice_responses_enabled=bool(voice_responses),
+        clicked_at_mono=time.monotonic(),
     )
-    thread.start()
-    return jsonify({"status": "initiated", "mode": mode_name, "lang": lang, "voice": voice, "continuous": continuous})
+    if not started:
+        return jsonify({"status": "busy", "message": msg}), 429
+
+    req_id = voice_session.state_machine.active_request_id or voice_session._pending_request_id
+    return jsonify({
+        "status": "initiated",
+        "request_id": req_id,
+        "mode": f"ONE_SHOT_{lang}_{voice}",
+        "mic_active": True,
+        "ui_status": "LISTENING",
+        "lang": lang,
+        "voice": voice,
+        "continuous": False,
+        "voice_state": voice_session.state_machine.state.value,
+    }), 202
 
 
+@app.route("/api/voice/stop", methods=["POST"])
+def api_voice_stop():
+    """Manually turn Voice OFF during capture without cancelling post-capture processing."""
+    res = voice_session.stop_listening_only()
+    return jsonify(res), 200
+
+
+@app.route("/api/command", methods=["POST"])
 @app.route("/api/simulate", methods=["GET", "POST"])
 def api_simulate():
-    """Trigger text command execution with language and voice support."""
-    prompt = request.args.get("prompt")
-    lang = request.args.get("lang") or "en-IN"
-    voice = request.args.get("voice") or "Lakshmi"
-
-    if not prompt and request.is_json:
-        payload = request.get_json(silent=True) or {}
-        prompt = payload.get("text") or payload.get("prompt")
-        lang = payload.get("lang") or lang
-        voice = payload.get("voice") or voice
-
-    if not prompt:
-        return jsonify({"status": "error", "message": "No prompt provided"}), 400
+    """Execute a multilingual text command through the unified DhwaniPipeline."""
+    payload = request.get_json(silent=True) or {} if request.is_json else {}
+    prompt = request.args.get("prompt") or payload.get("text") or payload.get("prompt") or ""
+    lang = request.args.get("lang") or payload.get("lang") or "auto"
+    device = request.args.get("device") or payload.get("device") or TARGET_DEVICE_SERIAL
+    req_id = request.args.get("request_id") or payload.get("request_id") or str(uuid.uuid4())[:12]
+    confirmed = bool(payload.get("confirmed", False))
+    sync_mode = (request.args.get("sync") in {"1", "true"}) or bool(payload.get("sync", False))
 
     prompt = prompt.strip()
+    if not prompt:
+        return jsonify({"status": "error", "request_id": req_id, "message": "Command text cannot be empty."}), 400
 
-    # Intercept STOP / CANCEL commands immediately even if pipeline is active!
-    if re.search(r"^(?:stop|cancel|abort|halt|pause|never\s*mind|exit|ruk|roko|bas|ఆపు|ఆపండి|రుకో|நிறுத்து|नಿಲ್ಲಿಸು|थांबवा)$", prompt, re.IGNORECASE):
+    # Immediate stop/cancel interception
+    if re.search(
+        r"^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?"
+        r"(?:stop|quit|cancel|abort|halt|never\s*mind|exit|kill|terminate|"
+        r"ruk|roko|aapu|aapandi|band\s*karo|band\s*kara|thambva|"
+        r"ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)"
+        r"(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$",
+        prompt,
+        re.IGNORECASE,
+    ):
         return api_stop()
 
-    if execution_lock.locked():
-        return jsonify({"status": "busy", "message": "Pipeline already active"}), 429
+    # Prevent duplicate submission of same request_id
+    cached = pipeline.get_cached_result(req_id)
+    if cached is not None:
+        return jsonify(cached), 200
 
-    cmd_args = ["--lang", lang, "--voice", voice, "--text-only", prompt]
+    if pipeline.is_busy() or execution_lock.locked() or voice_session.is_active():
+        return jsonify({
+            "status": "busy",
+            "request_id": req_id,
+            "message": "Another command or voice session is currently running. Please wait or press Stop.",
+        }), 429
+
+    if sync_mode:
+        result = pipeline.process_command(
+            text=prompt,
+            selected_device=device or None,
+            language_hint=lang,
+            request_id=req_id,
+            confirmed=confirmed,
+            emit_event=_emit_pipeline_event,
+        )
+        if isinstance(result.get("task_plan"), dict):
+            result["task_plan"]["tts_status"] = "SKIPPED"
+            socketio.emit("task_plan_update", {"request_id": req_id, "plan": result["task_plan"]})
+        socketio.emit("command_result", result)
+        return jsonify(result), 200
+
     thread = threading.Thread(
-        target=run_voice_commander_streaming,
-        args=(cmd_args, f"PROMPT: {prompt[:20]} ({lang})"),
-        daemon=True
+        target=_execute_text_request_worker,
+        args=(prompt, lang, device, req_id, confirmed),
+        daemon=True,
     )
     thread.start()
-    return jsonify({"status": "initiated", "prompt": prompt, "lang": lang, "voice": voice})
+    return jsonify({
+        "status": "initiated",
+        "request_id": req_id,
+        "prompt": prompt,
+        "lang": lang,
+        "device": device,
+    }), 202
+
+
+@app.route("/api/confirm", methods=["POST"])
+def api_confirm():
+    """Confirm or cancel a waiting high-impact or disambiguated action."""
+    payload = request.get_json(silent=True) or {}
+    answer = (payload.get("answer") or "").strip()
+    speak_ack = bool(payload.get("speak_ack", False))
+    async_mode = bool(payload.get("async", False))
+    if not answer:
+        return jsonify({"status": "error", "message": "Confirmation answer ('Yes' or 'No') is required."}), 400
+
+    voice_session.pipeline = pipeline
+
+    def _run_confirm():
+        result = pipeline.confirm_pending(answer, emit_event=_emit_pipeline_event)
+        if speak_ack and result.get("request_id"):
+            st = result.get("status", "failed")
+            ack_key = "rejected" if st == "rejected" else ("completed" if st == "completed" else "failed")
+            lang = (result.get("detected_language") or {}).get("primary_language") or voice_session._active_lang
+            voice_session.speak_acknowledgement(
+                ack_key,
+                lang,
+                str(result["request_id"]),
+                result=result.get("message", ""),
+                reason=result.get("message", ""),
+            )
+        if isinstance(result.get("task_plan"), dict):
+            result["task_plan"]["tts_status"] = "COMPLETED" if speak_ack else "SKIPPED"
+            socketio.emit("task_plan_update", {"request_id": result.get("request_id"), "plan": result["task_plan"]})
+        socketio.emit("command_result", result)
+        socketio.emit("tx_complete", {
+            "request_id": result.get("request_id"),
+            "status": result.get("status"),
+            "stopped_by_user": result.get("status") in {"cancelled", "rejected"},
+        })
+        return result
+
+    if async_mode:
+        threading.Thread(target=_run_confirm, daemon=True).start()
+        return jsonify({"status": "initiated", "message": "Confirmation accepted."}), 202
+
+    result = _run_confirm()
+    return jsonify(result), 200
 
 
 LANGUAGE_ACKNOWLEDGMENTS = {
@@ -2436,9 +3267,25 @@ LANGUAGE_ACKNOWLEDGMENTS = {
         "switch": "भाषा हिन्दी में सेट कर दी गई है। आपके आदेश की प्रतीक्षा है।",
         "voice": "आवाज़ {voice} में सेट कर दी गई है। मैं तैयार हूँ।"
     },
+    "ml-IN": {
+        "switch": "ഭാഷ മലയാളത്തിലേക്ക് മാറ്റി. നിങ്ങളുടെ നിർദ്ദേശത്തിനായി കാത്തിരിക്കുന്നു.",
+        "voice": "ശബ്ദം {voice} ആയി മാറ്റി. ഞാൻ തയ്യാറാണ്."
+    },
+    "bn-IN": {
+        "switch": "ভাষা বাংলায় পরিবর্তন করা হয়েছে। আপনার নির্দেশের জন্য অপেক্ষা করছি।",
+        "voice": "ভয়েস {voice}-এ পরিবর্তন করা হয়েছে। আমি প্রস্তুত।"
+    },
     "mr-IN": {
         "switch": "भाषा मराठीमध्ये बदलली आहे. आपल्या आदेशाची वाट पाहत आहे.",
         "voice": "आवाज {voice} मध्ये बदलला आहे. मी तयार आहे."
+    },
+    "gu-IN": {
+        "switch": "ભાષા ગુજરાતીમાં સેટ કરવામાં આવી છે. તમારા આદેશની રાહ જોઉં છું.",
+        "voice": "અવાજ {voice} માં બદલાયો છે. હું તૈયાર છું."
+    },
+    "pa-IN": {
+        "switch": "ਭਾਸ਼ਾ ਪੰਜਾਬੀ ਵਿੱਚ ਬਦਲ ਦਿੱਤੀ ਗਈ ਹੈ। ਤੁਹਾਡੇ ਹੁਕਮ ਦੀ ਉਡੀਕ ਹੈ।",
+        "voice": "ਆਵਾਜ਼ {voice} ਵਿੱਚ ਬਦਲ ਦਿੱਤੀ ਗਈ ਹੈ। ਮੈਂ ਤਿਆਰ ਹਾਂ।"
     },
     "or-IN": {
         "switch": "ଭାଷା ଓଡ଼ିଆକୁ ପରିବର୍ତ୍ତନ କରାଗଲା। ଆପଣଙ୍କ ଆଦେଶକୁ ଅପେକ୍ଷା।",
@@ -2487,8 +3334,12 @@ def api_acknowledge():
         if not ack_filepath.exists() or ack_filepath.stat().st_size == 0:
             synthesize_speech(ack_text, lang=canonical_lang, voice=voice, output_path=str(ack_filepath))
 
-        # Play audio on host PC default speakers (background thread)
-        threading.Thread(target=play_audio_file, args=(str(ack_filepath),), daemon=True).start()
+        # Play audio on host PC speakers under HalfDuplexGate (non-blocking)
+        threading.Thread(
+            target=voice_session.audio.play_wav,
+            args=(str(ack_filepath), voice_session._output_device),
+            daemon=True,
+        ).start()
     except Exception as e:
         print(f"[Ack] Synthesis error: {e}")
 
@@ -2512,17 +3363,27 @@ def api_acknowledge():
 
 @app.route("/api/stop", methods=["GET", "POST"])
 def api_stop():
-    """Cancel and terminate any currently running audio recording or Artemis task immediately."""
+    """Cancel only the active Dhwani/Artemis task safely without killing unrelated processes."""
     global current_process
     stopped = False
 
-    # 1. Halt Artemis Daemon scheduler tasks immediately on port 8000
-    try:
-        requests.post("http://127.0.0.1:8000/api/stop", json={"all": True, "device_id": TARGET_DEVICE_SERIAL}, timeout=1.0)
-    except Exception as e:
-        pass
+    # 1. Halt Artemis Daemon scheduler tasks on port 8000 if active
+    if TARGET_DEVICE_SERIAL:
+        try:
+            requests.post("http://127.0.0.1:8000/api/stop", json={"all": True, "device_id": TARGET_DEVICE_SERIAL}, timeout=0.8)
+        except Exception:
+            pass
 
-    # 2. Terminate the subprocess tree on Windows
+    # 2. Stop active voice session & cancel DhwaniPipeline Artemis task
+    voice_session.pipeline = pipeline
+    voice_stop_res = voice_session.stop_session(cancel_active_task=True)
+    if voice_stop_res.get("request_id"):
+        stopped = True
+    cancel_res = pipeline.cancel_active(serial=TARGET_DEVICE_SERIAL or None)
+    if cancel_res.get("artemis_stopped"):
+        stopped = True
+
+    # 3. Terminate legacy voice_commander subprocess tree if started via /api/listen
     if current_process:
         try:
             pid = current_process.pid
@@ -2531,34 +3392,16 @@ def api_stop():
                     current_process.stdout.close()
             except Exception:
                 pass
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False, timeout=4)
+            else:
+                current_process.terminate()
             stopped = True
         except Exception as e:
             print(f"[STOP] Exception terminating subprocess tree: {e}")
         finally:
             current_process = None
 
-    # 3. Kill any detached Artemis runners or child python CLI processes safely
-    try:
-        current_pid = os.getpid()
-        subprocess.run(
-            f'powershell -Command "Get-Process -Name python -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {current_pid} }} | Stop-Process -Force -ErrorAction SilentlyContinue"',
-            shell=True,
-            capture_output=True,
-            check=False,
-            timeout=3
-        )
-    except Exception:
-        pass
-
-    # 4. Dismiss active screen / dialog on phone and return to Home
-    try:
-        subprocess.run([ADB_BIN, "-s", TARGET_DEVICE_SERIAL, "shell", "input", "keyevent", "4"], timeout=2, capture_output=True)
-        subprocess.run([ADB_BIN, "-s", TARGET_DEVICE_SERIAL, "shell", "input", "keyevent", "3"], timeout=2, capture_output=True)
-    except Exception:
-        pass
-
-    # 5. Ensure execution lock is unlocked
     try:
         if execution_lock.locked():
             execution_lock.release()
@@ -2567,53 +3410,81 @@ def api_stop():
 
     socketio.emit("log_event", {
         "type": "SYS",
-        "line": "🛑 Process and running tasks stopped by user request.",
+        "line": "🛑 Active Dhwani task stopped by user request.",
         "timestamp": time.strftime("%H:%M:%S")
     })
-    socketio.emit("tx_complete", {"stopped_by_user": True})
+    socketio.emit("tx_complete", {"stopped_by_user": True, "status": "cancelled"})
     return jsonify({"status": "stopped", "process_killed": stopped})
 
 
 @app.route("/api/devices", methods=["GET"])
 def api_get_devices():
-    """Returns all attached Android devices/emulators and active selection."""
+    """Returns all attached Android devices/emulators (including unauthorized/offline) and readiness."""
+    global TARGET_DEVICE_SERIAL
+    disc = pipeline.adb.discover_devices()
+
+    # Auto-select ONLY if no target chosen yet and exactly 1 ready device exists
+    if not TARGET_DEVICE_SERIAL and len(disc.ready_devices) == 1:
+        TARGET_DEVICE_SERIAL = disc.ready_devices[0]["serial"]
+
+    ok, resolved_serial, status_message = pipeline.adb.resolve_target_device(TARGET_DEVICE_SERIAL)
     return jsonify({
-        "devices": get_connected_devices(),
-        "active": TARGET_DEVICE_SERIAL
+        "devices": disc.devices,
+        "active": TARGET_DEVICE_SERIAL,
+        "resolved": resolved_serial,
+        "ready": ok,
+        "adb_available": disc.adb_available,
+        "error": disc.error,
+        "status_message": status_message,
+        "needs_selection": len(disc.ready_devices) > 1 and not TARGET_DEVICE_SERIAL,
     })
 
 
 @app.route("/api/device/set", methods=["POST"])
 def api_set_device():
-    """Sets active target device serial."""
+    """Sets active target device serial and validates its ADB state."""
     global TARGET_DEVICE_SERIAL
     payload = request.get_json(silent=True) or {}
-    device = payload.get("device")
-    if device:
-        TARGET_DEVICE_SERIAL = device
-        socketio.emit("log_event", {
-            "type": "SYS",
-            "line": f"Target hardware switched to: {TARGET_DEVICE_SERIAL}",
-            "timestamp": time.strftime("%H:%M:%S")
-        })
-        return jsonify({"status": "ok", "active": TARGET_DEVICE_SERIAL})
-    return jsonify({"status": "error", "message": "Device serial required"}), 400
+    device = (payload.get("device") or "").strip()
+    if not device:
+        return jsonify({"status": "error", "message": "Device serial required"}), 400
+
+    TARGET_DEVICE_SERIAL = device
+    ok, _, status_msg = pipeline.adb.resolve_target_device(TARGET_DEVICE_SERIAL)
+    socketio.emit("log_event", {
+        "type": "SYS" if ok else "ERROR",
+        "line": f"Target hardware switched to {TARGET_DEVICE_SERIAL}: {status_msg}",
+        "timestamp": time.strftime("%H:%M:%S")
+    })
+    return jsonify({
+        "status": "ok" if ok else "warning",
+        "ready": ok,
+        "active": TARGET_DEVICE_SERIAL,
+        "message": status_msg,
+    })
 
 
 # ==============================================================================
 # Main Entry Point
 # ==============================================================================
 if __name__ == "__main__":
+    host = os.getenv("DHWANI_HOST", "127.0.0.1")
+    port = int(os.getenv("DHWANI_PORT", "5000"))
+
+    # Pre-warm ADB daemon cleanly before first command so `adb devices -l` never cold-start times out
+    pipeline.adb.run_raw(["start-server"], timeout=10.0)
+    if not TARGET_DEVICE_SERIAL:
+        TARGET_DEVICE_SERIAL = get_default_device()
+
     print("=" * 70)
-    print("✨  ARTEMIS // PAN-INDIAN NEO-HUMANIST CONSOLE")
-    print(f"Canvas: Pure White (#FFFFFF) with Tactile Candy Tokens")
-    print(f"Target Device: {TARGET_DEVICE_SERIAL} (Samsung Galaxy A36)")
+    print("✨  DHWANI // MULTILINGUAL ANDROID CONTROL CONSOLE")
+    print(f"Target Device: {TARGET_DEVICE_SERIAL or '(none selected)'}")
     print(f"Memory Vault: {MEMORY_FILE}")
-    print(f"Endpoint: http://localhost:5000")
+    print(f"Endpoint: http://{host}:{port}")
     print("=" * 70)
 
     mem = load_memory_vault()
     contacts_count = len(mem.get("contacts", {}))
     print(f"✓ Loaded {contacts_count} contacts from user_memory.json")
 
-    socketio.run(app, host="0.0.0.0", port=5000, debug=False, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=host, port=port, debug=False, allow_unsafe_werkzeug=True)

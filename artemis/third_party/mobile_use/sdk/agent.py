@@ -917,7 +917,8 @@ class AgentBase:
         traces_output_path = Path(task.request.trace_path).resolve()
 
         logger.info(f"[{task_name}] Compiling trace FROM FOLDER: " + str(temp_trace_path))
-        create_gif_from_trace_folder(temp_trace_path)
+        if os.getenv("ARTEMIS_SKIP_TRACE_GIF", "").strip() != "1":
+            create_gif_from_trace_folder(temp_trace_path)
         create_steps_json_from_trace_folder(temp_trace_path)
 
         logger.info(f"[{task_name}] Video created, removing dust...")
