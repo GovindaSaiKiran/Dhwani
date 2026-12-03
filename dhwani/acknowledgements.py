@@ -8,7 +8,7 @@ from gnani_bridge import resolve_language
 ACKNOWLEDGEMENTS: dict[str, dict[str, str]] = {
     "en-IN": {
         "listening": "I'm listening. Please tell me what you want me to do.",
-        "wake_prompt": "Yes? I'm listening. How can I help you?",
+        "wake_prompt": "Yes, I'm listening.",
         "command_received": "I heard your command.",
         "understood": "Understood: {action}.",
         "confirmation_required": "{question}",
@@ -27,7 +27,7 @@ ACKNOWLEDGEMENTS: dict[str, dict[str, str]] = {
     },
     "te-IN": {
         "listening": "నేను వింటున్నాను. మీరు ఏం చేయాలో చెప్పండి.",
-        "wake_prompt": "చెప్పండి, నేను వింటున్నాను. ఎలా సహాయం చేయగలను?",
+        "wake_prompt": "చెప్పండి, వింటున్నాను.",
         "command_received": "మీ ఆదేశం విన్నాను.",
         "understood": "అర్థమైంది: {action}.",
         "confirmation_required": "{question}",

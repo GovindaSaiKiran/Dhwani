@@ -11,10 +11,11 @@ import time
 import uuid
 
 from dhwani.acknowledgements import format_acknowledgement, resolve_session_language
-from dhwani.audio_capture import AudioManager, CaptureResult, VADConfig
-from dhwani.config import WORKSPACE_DIR, sanitize_diagnostic_text
+from dhwani.audio_capture import AudioManager, CaptureResult, VADConfig, WakeCaptureResult
+from dhwani.config import WORKSPACE_DIR, get_wake_word, get_wake_word_sensitivity, sanitize_diagnostic_text
 from dhwani.pipeline import DhwaniPipeline
 from dhwani.voice_state import VoiceState, VoiceStateMachine
+from dhwani.wake_word import LocalWakeWordSpotter, strip_wake_word_prefix
 from gnani_bridge import (
     STTResult,
     TTSResult,
@@ -23,20 +24,6 @@ from gnani_bridge import (
     transcribe_audio_detailed,
 )
 
-
-_WAKE_WORD_RE = re.compile(
-    r"^(?:(?:hey|hi|hello|ok|okay|oye)\s+)?"
-    r"(?:vinda|winda|binda|venda|windha|vindha|govinda|winter|window|vendor|"
-    r"విందా|వింద|विंदा|विन्दा|विन्द|விந்தா|விந்த|ವಿಂದಾ|ವಿಂದ|ବିନ୍ଦା|ଭିନ୍ଦା)"
-    r"[\s,:\-]*",
-    re.IGNORECASE,
-)
-
-_WAKE_EMBEDDED_RE = re.compile(
-    r"\b(?:vinda|winda|binda|venda|windha|vindha|govinda|"
-    r"విందా|వింద|विंदा|विन्दा|विन्द|விந்தா|விந்த|ವಿಂದಾ|ವಿಂದ|ବିନ୍ଦା|ଭିନ୍ଦା)\b[\s,:\-]*",
-    re.IGNORECASE,
-)
 
 _STOP_PHRASE_RE = re.compile(
     r"^(?:please\s+)?(?:stop|quit|cancel|abort|halt|never\s*mind|exit|kill|terminate|"
@@ -47,19 +34,9 @@ _STOP_PHRASE_RE = re.compile(
 )
 
 
-def extract_wake_word(text: str) -> tuple[bool, str]:
-    if not text:
-        return False, ""
-    clean = text.strip()
-    m = _WAKE_WORD_RE.search(clean)
-    if m:
-        rest = re.sub(r"^[^\w\s]+", "", clean[m.end():].strip()).strip()
-        return True, rest
-    m2 = _WAKE_EMBEDDED_RE.search(clean)
-    if m2:
-        combined = f"{clean[:m2.start()].strip()} {clean[m2.end():].strip()}".strip()
-        return True, re.sub(r"\s+", " ", combined)
-    return False, clean
+def extract_wake_word(text: str, wake_word: str | None = None) -> tuple[bool, str]:
+    """Configurable wake-word prefix isolator (replaces legacy hardcoded Vinda matcher)."""
+    return strip_wake_word_prefix(text, wake_word=wake_word)
 
 
 def is_voice_stop_phrase(text: str) -> bool:
@@ -80,6 +57,7 @@ class VoiceSessionManager:
         tts_fn=synthesize_speech_detailed,
         emit_event=None,
         work_dir: Path = WORKSPACE_DIR,
+        wake_spotter=None,
     ):
         self.pipeline = pipeline
         self.audio = audio_manager or AudioManager()
@@ -87,13 +65,24 @@ class VoiceSessionManager:
         self.tts_fn = tts_fn
         self._emit_cb = emit_event
         self.work_dir = Path(work_dir)
+        self._injected_wake_spotter = wake_spotter
 
         self.state_machine = VoiceStateMachine(on_transition=self._on_state_transition)
         self._session_lock = threading.Lock()
         self._capture_stop_event = threading.Event()
         self._stop_event = threading.Event()
+        self._wake_stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._always_on = False
+        self._wake_word_mode = False
+        self._wake_word = get_wake_word()
+        self._wake_sensitivity = get_wake_word_sensitivity()
+        self._wake_status_label = "disabled"
+        self._wake_stats = {"detections": 0, "commands_processed": 0, "last_wake_latency_ms": 0.0, "last_pattern": None}
+        self._conversation_mode = False
+        self._conversation_id = "default-conv"
+        self._user_id = "default"
+        self._session_timeout_s = 120.0
         self._mic_active = False
         self._ui_status = "IDLE"
         self._active_voice = "Lakshmi"
@@ -130,6 +119,20 @@ class VoiceSessionManager:
             "detail": sanitize_diagnostic_text(detail),
         })
 
+    def _emit_wake_state(self, status_label: str, request_id: str | None = None, detail: str = "", **extra) -> None:
+        self._wake_status_label = status_label
+        self._emit("wake_word_state", {
+            "active": self._wake_word_mode,
+            "status": status_label,
+            "wake_word": self._wake_word,
+            "sensitivity": self._wake_sensitivity,
+            "mic_active": self._mic_active,
+            "request_id": request_id or self.state_machine.active_request_id,
+            "detail": sanitize_diagnostic_text(detail),
+            "stats": dict(self._wake_stats),
+            **extra,
+        })
+
     def _on_state_transition(self, rec) -> None:
         self._emit("voice_state", {
             "request_id": rec.request_id,
@@ -139,6 +142,8 @@ class VoiceSessionManager:
             "mic_active": self._mic_active,
             "ui_status": self._ui_status,
             "always_on": self._always_on,
+            "wake_word_mode": self._wake_word_mode,
+            "wake_word": self._wake_word,
             "timestamp": rec.timestamp,
         })
 
@@ -149,6 +154,11 @@ class VoiceSessionManager:
             "mic_active": self._mic_active,
             "active_request_id": self.state_machine.active_request_id or self._pending_request_id,
             "always_on": self._always_on,
+            "wake_word_mode": self._wake_word_mode,
+            "wake_word": self._wake_word,
+            "wake_word_sensitivity": self._wake_sensitivity,
+            "wake_word_status": self._wake_status_label,
+            "wake_word_stats": dict(self._wake_stats),
             "language": self._active_lang,
             "voice": self._active_voice,
             "voice_responses_enabled": self._voice_responses_enabled,
@@ -342,15 +352,31 @@ class VoiceSessionManager:
         voice_responses_enabled: bool = True,
         vad_config: VADConfig | None = None,
         clicked_at_mono: float | None = None,
+        conversation_mode: bool = False,
+        conversation_id: str | None = None,
+        user_id: str = "default",
+        session_timeout_s: float = 120.0,
+        wake_word_mode: bool = False,
+        wake_word: str | None = None,
+        wake_word_sensitivity: float | None = None,
     ) -> tuple[bool, str]:
-        """Start a push-to-talk or continuous always-on voice session asynchronously."""
+        """Start a push-to-talk, local Meow wake-word, or explicit continuous conversation session."""
         with self._session_lock:
             if self.is_active() or self._mic_active:
                 return False, "A voice request is already active. Wait for IDLE or click Cancel Processing."
 
             self._capture_stop_event.clear()
             self._stop_event.clear()
-            self._always_on = bool(continuous)
+            self._wake_stop_event.clear()
+            self._wake_word_mode = bool(wake_word_mode or continuous)
+            self._wake_word = get_wake_word(wake_word)
+            self._wake_sensitivity = get_wake_word_sensitivity(wake_word_sensitivity)
+            self._always_on = bool(self._wake_word_mode or conversation_mode)
+            self._conversation_mode = bool(conversation_mode)
+            if conversation_id:
+                self._conversation_id = conversation_id.strip()
+            self._user_id = (user_id or "default").strip()
+            self._session_timeout_s = max(15.0, float(session_timeout_s))
             self._mic_active = False
             self._last_error_info = None
             self._last_latency_report = None
@@ -371,8 +397,15 @@ class VoiceSessionManager:
                 if oldest != req_id:
                     self._req_mono.pop(oldest, None)
 
-            target = self._continuous_worker if continuous else self._single_shot_worker
-            args = (vad_config,) if continuous else (vad_config, req_id)
+            if self._wake_word_mode:
+                target = self._wake_word_worker
+                args = (vad_config,)
+            elif self._conversation_mode:
+                target = self._continuous_conversation_worker
+                args = (vad_config,)
+            else:
+                target = self._single_shot_worker
+                args = (vad_config, req_id)
             self._worker_thread = threading.Thread(
                 target=target,
                 args=args,
@@ -380,7 +413,41 @@ class VoiceSessionManager:
                 name="DhwaniVoiceWorker",
             )
             self._worker_thread.start()
-            return True, "Voice capture started."
+            msg = (
+                f"Wake Word Mode ({self._wake_word.upper()}) enabled."
+                if self._wake_word_mode
+                else ("Continuous conversation started." if self._conversation_mode else "Voice capture started.")
+            )
+            return True, msg
+
+    def disable_wake_word_mode(self, cancel_active_task: bool = False) -> dict:
+        """Cleanly shut down continuous wake-word monitoring without confusing it with task cancel."""
+        self._wake_word_mode = False
+        self._always_on = False
+        self._wake_stop_event.set()
+        self._capture_stop_event.set()
+        if cancel_active_task:
+            self._stop_event.set()
+        req_id = self.state_machine.active_request_id or self._pending_request_id
+        self._set_mic_active(False, req_id, reason="wake_word_disabled")
+        if cancel_active_task:
+            self.pipeline.cancel_active(serial=self._active_device, request_id=req_id)
+
+        if self._worker_thread and self._worker_thread.is_alive() and threading.current_thread() != self._worker_thread:
+            self._worker_thread.join(timeout=2.5)
+
+        if self.state_machine.state != VoiceState.IDLE:
+            self.state_machine.reset()
+        self._set_ui_status("IDLE", req_id, "Wake Word Mode disabled")
+        self._emit_wake_state("disabled", req_id, f"Wake Word Mode ({self._wake_word.upper()}) disabled.")
+        self._pending_request_id = None
+        return {
+            "status": "disabled",
+            "wake_word_mode": False,
+            "wake_word": self._wake_word,
+            "mic_active": False,
+            "ui_status": "IDLE",
+        }
 
     def stop_listening_only(self) -> dict:
         """Manually turn Voice OFF during capture without cancelling post-capture processing."""
@@ -407,8 +474,10 @@ class VoiceSessionManager:
     def stop_session(self, cancel_active_task: bool = True) -> dict:
         """Cancel microphone capture AND any active STT/pipeline/Artemis/TTS processing."""
         self._capture_stop_event.set()
+        self._wake_stop_event.set()
         self._stop_event.set()
         self._always_on = False
+        self._wake_word_mode = False
         req_id = self.state_machine.active_request_id or self._pending_request_id
         self._set_mic_active(False, req_id, reason="cancelled")
 
@@ -429,6 +498,7 @@ class VoiceSessionManager:
             self.state_machine.reset()
 
         self._set_ui_status("IDLE", req_id, "Idle")
+        self._emit_wake_state("disabled", req_id, "Stopped.")
         self._pending_request_id = None
         return {"status": "cancelled", "mic_active": False, "ui_status": "IDLE", "request_id": req_id}
 
@@ -469,38 +539,239 @@ class VoiceSessionManager:
             })
 
     def _continuous_worker(self, vad_config: VADConfig | None = None) -> None:
-        awaiting_until = 0.0
-        cfg = vad_config or VADConfig(no_speech_timeout_s=3.0)
-        init_id = f"vinit-{uuid.uuid4().hex[:6]}"
+        self._wake_word_worker(vad_config=vad_config)
+
+    def _wake_word_worker(self, vad_config: VADConfig | None = None) -> None:
+        """Continuous local wake-word standby loop supporting Pattern A & Pattern B without cloud standby audio."""
+        standby_cfg = vad_config or VADConfig(no_speech_timeout_s=7.0, silence_duration_s=0.65)
+        try:
+            spotter = self._injected_wake_spotter or LocalWakeWordSpotter(
+                wake_word=self._wake_word,
+                sensitivity=self._wake_sensitivity,
+            )
+        except Exception as exc:
+            err_msg = sanitize_diagnostic_text(str(exc))
+            self._wake_word_mode = False
+            self._always_on = False
+            self._set_ui_status("ERROR", None, f"Wake Word setup failed: {err_msg}")
+            self._emit_wake_state("recognition_failed", None, err_msg)
+            self._emit("tx_complete", {"stopped_by_user": False, "status": "error", "error": err_msg})
+            return
+
         self._emit("log_event", {
             "type": "WAKE",
-            "line": "Always-On listening engaged. Say 'Vinda' + command (or 'Vinda stop').",
+            "line": f"Local Wake Word Mode engaged for '{self._wake_word.upper()}' (standby audio stays offline in RAM).",
             "timestamp": time.strftime("%H:%M:%S"),
         })
-        self.speak_acknowledgement("listening", self._active_lang, init_id, speak_audio=self._voice_responses_enabled)
 
-        while not self._stop_event.is_set():
-            req_id = f"vreq-{uuid.uuid4().hex[:8]}"
-            try:
-                self.state_machine.begin_request(req_id, VoiceState.LISTENING, "Always-on cycle")
-                in_window = time.monotonic() < awaiting_until
-                is_wake_active, new_window = self._execute_single_utterance(
-                    req_id,
-                    vad_config=cfg,
-                    require_wake_word=(not in_window),
-                    cycle_silently_on_timeout=True,
-                )
-                if new_window:
-                    awaiting_until = time.monotonic() + 10.0
-                elif is_wake_active:
-                    awaiting_until = 0.0
-            except Exception as exc:
-                self.state_machine.force_terminal(req_id, VoiceState.FAILED, sanitize_diagnostic_text(str(exc)))
-                time.sleep(0.3)
-            finally:
-                self.state_machine.finish_to_idle(req_id)
+        try:
+            while not self._wake_stop_event.is_set() and not self._stop_event.is_set():
+                # Half-duplex guard: wait until any TTS finishes playing before opening mic
+                if not self.audio.half_duplex.wait_until_clear(stop_event=self._wake_stop_event):
+                    break
 
-        self._emit("tx_complete", {"stopped_by_user": True, "status": "cancelled"})
+                req_id = f"vwake-{uuid.uuid4().hex[:8]}"
+                self._pending_request_id = req_id
+                self._req_mono[req_id] = {"voice_button_clicked": time.monotonic()}
+                wav_path = str(self.work_dir / f"voice_wake_{req_id}.wav")
+
+                try:
+                    self.state_machine.begin_request(
+                        req_id,
+                        VoiceState.WAKE_WORD_STANDBY,
+                        f"Waiting for '{self._wake_word}'",
+                    )
+                    self._set_ui_status("WAKE_WORD_STANDBY", req_id, f"Waiting for '{self._wake_word}'...")
+                    self._emit_wake_state("waiting_for_wake_word", req_id, f"Listening locally for '{self._wake_word}'")
+
+                    def _on_standby_ready():
+                        self._set_mic_active(True, req_id, reason="wake_standby")
+
+                    def _on_wake_hit(ev_dict: dict):
+                        self._wake_stats["detections"] = int(self._wake_stats.get("detections", 0)) + 1
+                        self._wake_stats["last_wake_latency_ms"] = float(ev_dict.get("latency_ms", 0.0))
+                        try:
+                            if self.state_machine.state == VoiceState.WAKE_WORD_STANDBY:
+                                self.state_machine.transition(req_id, VoiceState.WAKE_WORD_DETECTED, f"Detected '{self._wake_word}'")
+                        except Exception:
+                            pass
+                        self._set_ui_status("WAKE_WORD_DETECTED", req_id, f"Wake word '{self._wake_word}' detected")
+                        self._emit_wake_state("wake_word_detected", req_id, f"Heard '{self._wake_word}'", event=ev_dict)
+
+                    def _on_cmd_cont():
+                        self._set_ui_status("RECORDING", req_id, "Capturing command immediately after wake word...")
+                        try:
+                            if self.state_machine.state == VoiceState.WAKE_WORD_DETECTED:
+                                self.state_machine.transition(req_id, VoiceState.LISTENING, "Continuing command stream")
+                                self.state_machine.transition(req_id, VoiceState.RECORDING, "Recording Pattern B utterance")
+                        except Exception:
+                            pass
+                        self._emit_wake_state("listening_for_command", req_id, "Listening for command (Pattern B)")
+
+                    wres: WakeCaptureResult = self.audio.monitor_wake_word_or_command(
+                        spotter=spotter,
+                        command_output_path=wav_path,
+                        config=standby_cfg,
+                        input_device=self._input_device,
+                        stop_event=self._wake_stop_event,
+                        on_mic_ready=_on_standby_ready,
+                        on_wake_detected=_on_wake_hit,
+                        on_command_speech_start=_on_cmd_cont,
+                    )
+                    self._set_mic_active(False, req_id, reason=wres.pattern or "standby_exit")
+
+                    if wres.pattern == "stopped" or self._wake_stop_event.is_set() or self._stop_event.is_set():
+                        self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Wake word mode stopped")
+                        break
+
+                    if wres.pattern == "suppressed":
+                        self.state_machine.transition(req_id, VoiceState.RECOVERING, "Paused cleanly for TTS")
+                        continue
+
+                    if wres.pattern == "error":
+                        err_msg = wres.error or wres.reason or "Microphone error"
+                        status_tag = "mic_unavailable" if wres.reason in {"mic_unavailable", "device_disconnected"} else "recognition_failed"
+                        self._set_ui_status("ERROR", req_id, err_msg)
+                        self._emit_wake_state(status_tag, req_id, err_msg)
+                        self.state_machine.force_terminal(req_id, VoiceState.ERROR, err_msg)
+                        break
+
+                    session_lang = self._active_lang
+
+                    if wres.pattern == "A":
+                        # Pattern A: "Meow" followed by pause -> play short prompt, then capture command
+                        self._wake_stats["last_pattern"] = "A"
+                        self.speak_acknowledgement("wake_prompt", session_lang, req_id, speak_audio=self._voice_responses_enabled)
+                        if self._wake_stop_event.is_set() or self._stop_event.is_set():
+                            break
+                        self._emit_wake_state("listening_for_command", req_id, "Listening for command after wake prompt")
+                        self.state_machine.finish_to_idle(req_id)
+
+                        cmd_req_id = f"vcmd-{uuid.uuid4().hex[:8]}"
+                        self._pending_request_id = cmd_req_id
+                        self._req_mono[cmd_req_id] = {"voice_button_clicked": time.monotonic()}
+                        self._set_ui_status("LISTENING", cmd_req_id, "Listening for your command...")
+                        self.state_machine.begin_request(cmd_req_id, VoiceState.LISTENING, "Pattern A command capture")
+                        had_cmd, _ = self._execute_single_utterance(
+                            cmd_req_id,
+                            vad_config=standby_cfg,
+                            require_wake_word=False,
+                            cycle_silently_on_timeout=False,
+                            strip_optional_wake=True,
+                        )
+                        if had_cmd:
+                            self._wake_stats["commands_processed"] = int(self._wake_stats.get("commands_processed", 0)) + 1
+                        self.state_machine.finish_to_idle(cmd_req_id)
+                        req_id = cmd_req_id
+
+                    elif wres.pattern == "B" and wres.capture and wres.capture.ok:
+                        # Pattern B: "Meow, open WhatsApp" in one utterance -> process buffered WAV directly
+                        self._wake_stats["last_pattern"] = "B"
+                        self._emit_wake_state("command_captured", req_id, "Wake word + command captured together (Pattern B)")
+                        had_cmd, _ = self._process_captured_audio(
+                            req_id=req_id,
+                            cap=wres.capture,
+                            wav_path=wav_path,
+                            session_lang=session_lang,
+                            require_wake_word=False,
+                            strip_optional_wake=True,
+                        )
+                        if had_cmd:
+                            self._wake_stats["commands_processed"] = int(self._wake_stats.get("commands_processed", 0)) + 1
+
+                except Exception as exc:
+                    err_msg = sanitize_diagnostic_text(str(exc))
+                    self.state_machine.force_terminal(req_id, VoiceState.FAILED, err_msg)
+                    self._emit_wake_state("recognition_failed", req_id, err_msg)
+                    time.sleep(0.25)
+                finally:
+                    try:
+                        if os.path.exists(wav_path):
+                            os.remove(wav_path)
+                    except OSError:
+                        pass
+                    spotter.reset()
+                    self.state_machine.finish_to_idle(req_id)
+                    if self._wake_word_mode and not self._wake_stop_event.is_set() and not self._stop_event.is_set():
+                        self._emit_wake_state("returned_to_standby", req_id, f"Returned to standby for '{self._wake_word}'")
+        finally:
+            self._wake_word_mode = False
+            self._always_on = False
+            self._set_mic_active(False, self._pending_request_id, reason="wake_worker_exit")
+            self._pending_request_id = None
+            if self._wake_status_label not in {"mic_unavailable", "recognition_failed"}:
+                self._set_ui_status("IDLE", None, "Wake Word Mode stopped")
+                self._emit_wake_state("disabled", None, "Wake Word Mode disabled.")
+            self._emit("tx_complete", {"stopped_by_user": self._wake_stop_event.is_set() or self._stop_event.is_set(), "status": "idle"})
+
+    def _continuous_conversation_worker(self, vad_config: VADConfig | None = None) -> None:
+        """Hands-free turn-by-turn continuous conversation loop (explicitly started/stopped).
+
+        Enforces one-utterance-at-a-time capture, stops mic BEFORE STT & TTS playback to
+        prevent TTS self-capture, recovers cleanly after STT failures, and honors inactivity timeout.
+        """
+        cfg = vad_config or VADConfig(no_speech_timeout_s=7.0)
+        deadline = time.monotonic() + self._session_timeout_s
+        consecutive_empty = 0
+        max_empty_cycles = 2
+        self._emit("conversation_session_state", {
+            "active": True,
+            "conversation_id": self._conversation_id,
+            "timeout_s": self._session_timeout_s,
+        })
+        try:
+            while not self._stop_event.is_set():
+                if time.monotonic() >= deadline:
+                    self._emit("log_event", {
+                        "type": "SYS",
+                        "line": "Continuous conversation ended due to inactivity timeout.",
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                    break
+                req_id = f"vconv-{uuid.uuid4().hex[:8]}"
+                self._pending_request_id = req_id
+                self._req_mono[req_id] = {"voice_button_clicked": time.monotonic()}
+                had_speech = False
+                try:
+                    self._set_ui_status("LISTENING", req_id, "Listening (continuous conversation)...")
+                    self.state_machine.begin_request(req_id, VoiceState.LISTENING, "Conversation turn started")
+                    had_speech, _ = self._execute_single_utterance(
+                        req_id,
+                        vad_config=cfg,
+                        require_wake_word=False,
+                        cycle_silently_on_timeout=True,
+                    )
+                except Exception as exc:
+                    self.state_machine.force_terminal(req_id, VoiceState.FAILED, sanitize_diagnostic_text(str(exc)))
+                finally:
+                    if self._mic_active:
+                        self._set_mic_active(False, req_id, reason="turn_finished")
+                    self.state_machine.finish_to_idle(req_id)
+
+                if had_speech:
+                    consecutive_empty = 0
+                    deadline = time.monotonic() + self._session_timeout_s
+                    # Brief acoustic guard after TTS playback ends so speaker echo never triggers VAD
+                    time.sleep(0.15)
+                else:
+                    consecutive_empty += 1
+                    if consecutive_empty >= max_empty_cycles:
+                        break
+        finally:
+            self._conversation_mode = False
+            self._always_on = False
+            self._pending_request_id = None
+            self._set_ui_status("IDLE", None, "Conversation ended")
+            self._emit("conversation_session_state", {
+                "active": False,
+                "conversation_id": self._conversation_id,
+            })
+            self._emit("tx_complete", {
+                "stopped_by_user": self._stop_event.is_set(),
+                "status": "idle",
+                "ui_status": "IDLE",
+                "mic_active": False,
+            })
 
     def _execute_single_utterance(
         self,
@@ -508,6 +779,7 @@ class VoiceSessionManager:
         vad_config: VADConfig | None = None,
         require_wake_word: bool = False,
         cycle_silently_on_timeout: bool = False,
+        strip_optional_wake: bool = False,
     ) -> tuple[bool, bool]:
         """Run Capture -> STT -> Pipeline -> Acknowledgement for one utterance.
 
@@ -515,30 +787,6 @@ class VoiceSessionManager:
         """
         session_lang = self._active_lang
         wav_path = str(self.work_dir / f"voice_cmd_{req_id}.wav")
-        preserved_diag = False
-
-        def _preserve_failed_audio(stage: str, err: str, transcript: str = "") -> None:
-            nonlocal preserved_diag
-            diag_wav = None
-            if os.path.exists(wav_path) and os.path.getsize(wav_path) > 0:
-                try:
-                    import shutil
-                    dest = self.work_dir / "voice_last_failed.wav"
-                    shutil.copyfile(wav_path, dest)
-                    diag_wav = dest.name
-                except Exception:
-                    diag_wav = None
-            self._last_error_info = {
-                "request_id": req_id,
-                "failing_stage": stage,
-                "audio_file": diag_wav,
-                "audio_duration_s": round(cap.duration_s, 3),
-                "transcript": transcript,
-                "error": sanitize_diagnostic_text(err),
-                "timestamp": time.time(),
-            }
-            preserved_diag = True
-            self._emit("voice_error", self._last_error_info)
 
         def _on_speech():
             self._set_ui_status("RECORDING", req_id, "Speech detected — recording utterance")
@@ -562,7 +810,7 @@ class VoiceSessionManager:
 
         try:
             if not cap.ok:
-                if cap.reason == "cancelled":
+                if cap.reason in {"cancelled", "stopped"} or self._stop_event.is_set() or (self._wake_word_mode and self._wake_stop_event.is_set()):
                     self._set_ui_status("CANCELLED", req_id, "Listening stopped manually before speech completed.")
                     self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, cap.error or "Cancelled")
                 elif cap.reason in {"no_speech_timeout", "speech_too_short", "buffer_error"}:
@@ -598,133 +846,183 @@ class VoiceSessionManager:
                     self.speak_acknowledgement("failed", session_lang, req_id, reason=err_msg)
                 return False, False
 
-            if self._stop_event.is_set():
-                self._set_ui_status("CANCELLED", req_id, "Processing cancelled by user.")
-                self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Cancelled before STT")
-                return False, False
-
-            # Endpoint detected -> Voice is OFF; transition to PROCESSING -> STT
-            self._set_ui_status("PROCESSING", req_id, "Processing your command (transcribing speech)...")
-            self.state_machine.transition(req_id, VoiceState.ENDPOINT_DETECTED, f"Stopped ({cap.reason}, {cap.duration_s:.2f}s)")
-            self.state_machine.transition(req_id, VoiceState.PROCESSING, "Voice OFF — processing captured utterance")
-            self.state_machine.transition(req_id, VoiceState.TRANSCRIBING, f"Calling Gnani STT ({session_lang})")
-
-            mono["stt_started"] = time.monotonic()
-            stt_res: STTResult = self.stt_fn(wav_path, lang=session_lang)
-            mono["stt_completed"] = time.monotonic()
-            self._emit("stt_result", {"request_id": req_id, **stt_res.to_dict()})
-
-            if self._stop_event.is_set():
-                self._set_ui_status("CANCELLED", req_id, "Processing cancelled by user.")
-                self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Cancelled during STT")
-                return False, False
-
-            if not stt_res.ok:
-                err_msg = stt_res.error or f"STT failed ({stt_res.status})"
-                fail_stage = "stt_empty" if stt_res.status == "empty_transcript" else "stt"
-                _preserve_failed_audio(fail_stage, err_msg)
-                self._last_recognition_diag = {
-                    "request_id": req_id,
-                    "audio_meta": cap.to_dict(),
-                    "raw_stt_transcript": stt_res.transcript,
-                    "stt_language": stt_res.language_code,
-                    "stt_status": stt_res.status,
-                    "recognized_language": None,
-                    "normalized_transcript": None,
-                    "intent": None,
-                    "entities": None,
-                    "execution_route": None,
-                    "error_source": "ASR",
-                }
-                if self._last_error_info:
-                    self._last_error_info["failure_class"] = (
-                        "C_VALID_AUDIO_EMPTY_TRANSCRIPT" if stt_res.status == "empty_transcript" else "D_STT_REQUEST_FAILED"
-                    )
-                self._set_ui_status("ERROR", req_id, err_msg)
-                if stt_res.status == "empty_transcript":
-                    self.state_machine.force_terminal(req_id, VoiceState.NOT_UNDERSTOOD, err_msg)
-                    self.speak_acknowledgement("not_understood", session_lang, req_id)
-                elif stt_res.status == "timeout":
-                    self.state_machine.force_terminal(req_id, VoiceState.TIMED_OUT, err_msg)
-                    self.speak_acknowledgement("timed_out", session_lang, req_id)
-                elif stt_res.status == "unsupported_language":
-                    self.state_machine.force_terminal(req_id, VoiceState.UNSUPPORTED, err_msg)
-                    self.speak_acknowledgement("unsupported", session_lang, req_id)
-                else:
-                    self.state_machine.force_terminal(req_id, VoiceState.STT_FAILED, err_msg)
-                    self.speak_acknowledgement("stt_failed", session_lang, req_id)
-                return False, False
-
-            transcript = stt_res.transcript.strip()
-            self._emit("speech_decoded", {"request_id": req_id, "text": transcript, "language": stt_res.language_code})
-
-            effective_text = transcript
-            if require_wake_word:
-                has_wake, stripped = extract_wake_word(transcript)
-                if not has_wake:
-                    self._emit("wake_filtered", {"request_id": req_id, "line": f"Ambient filtered: {transcript}"})
-                    self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, "Ambient speech filtered")
-                    return False, False
-                effective_text = stripped
-                if not effective_text:
-                    self.state_machine.transition(req_id, VoiceState.WAKE_WORD_DETECTED, "Wake word 'Vinda' detected")
-                    self.speak_acknowledgement("wake_prompt", session_lang, req_id)
-                    self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, "Wake prompt spoken")
-                    return True, True
-
-            if is_voice_stop_phrase(effective_text):
-                self.pipeline.cancel_active(serial=self._active_device, request_id=req_id)
-                self._set_ui_status("CANCELLED", req_id, "Voice stop phrase received")
-                self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Voice stop phrase received")
-                self.speak_acknowledgement("cancelled", session_lang, req_id)
-                return True, False
-
-            # Run unified DhwaniPipeline (NLP -> Intent -> Route -> Fast Path / Artemis)
-            self._set_ui_status("PROCESSING", req_id, f"Understanding: {effective_text}")
-            self.state_machine.transition(req_id, VoiceState.UNDERSTANDING, f"Understanding: {effective_text}")
-
-            if self.pipeline.pending.get():
-                self.state_machine.transition(req_id, VoiceState.EXECUTING, "Processing confirmation reply")
-                res = self.pipeline.confirm_pending(effective_text, emit_event=self._emit)
-                return self._finalize_pipeline_result(req_id, res, session_lang, cap, stt_res, _preserve_failed_audio), False
-
-            def _progress_handler(evt: dict):
-                step_num = int(evt.get("step", 0))
-                detail = str(evt.get("detail", "")).strip()
-                if detail:
-                    self._emit("acknowledgement", {
-                        "request_id": req_id,
-                        "stage": "progress",
-                        "language": session_lang,
-                        "text": f"Step {step_num}: {detail}",
-                        "spoken": False,
-                    })
-
-            def _pipeline_emit(evt_name: str, payload: dict):
-                if evt_name == "stage_update" and payload.get("stage") in {"adb_execution", "artemis_execution"}:
-                    try:
-                        if self.state_machine.state == VoiceState.UNDERSTANDING:
-                            self.state_machine.transition(req_id, VoiceState.EXECUTING, "Executing command on device")
-                    except Exception:
-                        pass
-                self._emit(evt_name, payload)
-
-            self._set_ui_status("EXECUTING", req_id, "Executing command on device...")
-            res = self.pipeline.process_command(
-                text=effective_text,
-                selected_device=self._active_device,
-                language_hint=self._active_lang_hint,
-                request_id=req_id,
-                emit_event=_pipeline_emit,
-                on_progress=_progress_handler,
+            return self._process_captured_audio(
+                req_id=req_id,
+                cap=cap,
+                wav_path=wav_path,
+                session_lang=session_lang,
+                require_wake_word=require_wake_word,
+                strip_optional_wake=strip_optional_wake,
             )
-            return self._finalize_pipeline_result(req_id, res, session_lang, cap, stt_res, _preserve_failed_audio), False
         finally:
             try:
                 if os.path.exists(wav_path):
                     os.remove(wav_path)
             except OSError:
                 pass
+
+    def _process_captured_audio(
+        self,
+        req_id: str,
+        cap: CaptureResult,
+        wav_path: str,
+        session_lang: str,
+        require_wake_word: bool = False,
+        strip_optional_wake: bool = False,
+    ) -> tuple[bool, bool]:
+        """Shared post-capture stage: STT -> Wake-Word Prefix Guard -> Conversational/Action Pipeline -> TTS."""
+        mono = self._req_mono.setdefault(req_id, {})
+
+        def _preserve_failed_audio(stage: str, err: str, transcript: str = "") -> None:
+            diag_wav = None
+            if os.path.exists(wav_path) and os.path.getsize(wav_path) > 0:
+                try:
+                    import shutil
+                    dest = self.work_dir / "voice_last_failed.wav"
+                    shutil.copyfile(wav_path, dest)
+                    diag_wav = dest.name
+                except Exception:
+                    diag_wav = None
+            self._last_error_info = {
+                "request_id": req_id,
+                "failing_stage": stage,
+                "audio_file": diag_wav,
+                "audio_duration_s": round(cap.duration_s, 3),
+                "transcript": transcript,
+                "error": sanitize_diagnostic_text(err),
+                "timestamp": time.time(),
+            }
+            self._emit("voice_error", self._last_error_info)
+
+        if self._stop_event.is_set() or (self._wake_word_mode and self._wake_stop_event.is_set()):
+            self._set_ui_status("CANCELLED", req_id, "Processing cancelled by user.")
+            self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Cancelled before STT")
+            return False, False
+
+        self._set_ui_status("PROCESSING", req_id, "Processing your command (transcribing speech)...")
+        self.state_machine.transition(req_id, VoiceState.ENDPOINT_DETECTED, f"Stopped ({cap.reason}, {cap.duration_s:.2f}s)")
+        self.state_machine.transition(req_id, VoiceState.PROCESSING, "Voice OFF — processing captured utterance")
+        self.state_machine.transition(req_id, VoiceState.TRANSCRIBING, f"Calling Gnani STT ({session_lang})")
+
+        mono["stt_started"] = time.monotonic()
+        stt_res: STTResult = self.stt_fn(wav_path, lang=session_lang)
+        mono["stt_completed"] = time.monotonic()
+        self._emit("stt_result", {"request_id": req_id, **stt_res.to_dict()})
+
+        if self._stop_event.is_set():
+            self._set_ui_status("CANCELLED", req_id, "Processing cancelled by user.")
+            self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Cancelled during STT")
+            return False, False
+
+        if not stt_res.ok:
+            err_msg = stt_res.error or f"STT failed ({stt_res.status})"
+            fail_stage = "stt_empty" if stt_res.status == "empty_transcript" else "stt"
+            _preserve_failed_audio(fail_stage, err_msg)
+            self._last_recognition_diag = {
+                "request_id": req_id,
+                "audio_meta": cap.to_dict(),
+                "raw_stt_transcript": stt_res.transcript,
+                "stt_language": stt_res.language_code,
+                "stt_status": stt_res.status,
+                "recognized_language": None,
+                "normalized_transcript": None,
+                "intent": None,
+                "entities": None,
+                "execution_route": None,
+                "error_source": "ASR",
+            }
+            if self._last_error_info:
+                self._last_error_info["failure_class"] = (
+                    "C_VALID_AUDIO_EMPTY_TRANSCRIPT" if stt_res.status == "empty_transcript" else "D_STT_REQUEST_FAILED"
+                )
+            self._set_ui_status("ERROR", req_id, err_msg)
+            if self._wake_word_mode:
+                self._emit_wake_state("recognition_failed", req_id, err_msg)
+            if stt_res.status == "empty_transcript":
+                self.state_machine.force_terminal(req_id, VoiceState.NOT_UNDERSTOOD, err_msg)
+                self.speak_acknowledgement("not_understood", session_lang, req_id)
+            elif stt_res.status == "timeout":
+                self.state_machine.force_terminal(req_id, VoiceState.TIMED_OUT, err_msg)
+                self.speak_acknowledgement("timed_out", session_lang, req_id)
+            elif stt_res.status == "unsupported_language":
+                self.state_machine.force_terminal(req_id, VoiceState.UNSUPPORTED, err_msg)
+                self.speak_acknowledgement("unsupported", session_lang, req_id)
+            else:
+                self.state_machine.force_terminal(req_id, VoiceState.STT_FAILED, err_msg)
+                self.speak_acknowledgement("stt_failed", session_lang, req_id)
+            return False, False
+
+        transcript = stt_res.transcript.strip()
+        self._emit("speech_decoded", {"request_id": req_id, "text": transcript, "language": stt_res.language_code})
+
+        effective_text = transcript
+        if require_wake_word:
+            has_wake, stripped = strip_wake_word_prefix(transcript, wake_word=self._wake_word)
+            if not has_wake:
+                self._emit("wake_filtered", {"request_id": req_id, "line": f"Ambient filtered: {transcript}"})
+                self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, "Ambient speech filtered")
+                return False, False
+            effective_text = stripped
+            if not effective_text:
+                self.state_machine.transition(req_id, VoiceState.WAKE_WORD_DETECTED, f"Wake word '{self._wake_word}' detected")
+                self.speak_acknowledgement("wake_prompt", session_lang, req_id)
+                self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, "Wake prompt spoken")
+                return True, True
+        elif strip_optional_wake:
+            has_wake, stripped = strip_wake_word_prefix(transcript, wake_word=self._wake_word)
+            if has_wake:
+                effective_text = stripped
+                if not effective_text:
+                    # User said ONLY "Meow" in Pattern B/follow-up -> never route bare wake word as Android action!
+                    self.speak_acknowledgement("wake_prompt", session_lang, req_id)
+                    self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, "Bare wake word handled")
+                    return False, False
+
+        if is_voice_stop_phrase(effective_text):
+            self.pipeline.cancel_active(serial=self._active_device, request_id=req_id)
+            self._set_ui_status("CANCELLED", req_id, "Voice stop phrase received")
+            self.state_machine.force_terminal(req_id, VoiceState.CANCELLED, "Voice stop phrase received")
+            self.speak_acknowledgement("cancelled", session_lang, req_id)
+            return True, False
+
+        self._set_ui_status("PROCESSING", req_id, f"Understanding: {effective_text}")
+        self.state_machine.transition(req_id, VoiceState.UNDERSTANDING, f"Understanding: {effective_text}")
+
+        def _progress_handler(evt: dict):
+            step_num = int(evt.get("step", 0))
+            detail = str(evt.get("detail", "")).strip()
+            if detail:
+                self._emit("acknowledgement", {
+                    "request_id": req_id,
+                    "stage": "progress",
+                    "language": session_lang,
+                    "text": f"Step {step_num}: {detail}",
+                    "spoken": False,
+                })
+
+        def _pipeline_emit(evt_name: str, payload: dict):
+            if evt_name == "stage_update" and payload.get("stage") in {"adb_execution", "artemis_execution"}:
+                try:
+                    if self.state_machine.state == VoiceState.UNDERSTANDING:
+                        self.state_machine.transition(req_id, VoiceState.EXECUTING, "Executing command on device")
+                except Exception:
+                    pass
+            self._emit(evt_name, payload)
+
+        self._set_ui_status("EXECUTING", req_id, "Processing turn...")
+        if self._wake_word_mode:
+            self._emit_wake_state("processing", req_id, f"Processing: {effective_text}")
+        res = self.pipeline.process_turn(
+            text=effective_text,
+            conversation_id=self._conversation_id,
+            user_id=self._user_id,
+            selected_device=self._active_device,
+            language_hint=self._active_lang_hint,
+            request_id=req_id,
+            emit_event=_pipeline_emit,
+            on_progress=_progress_handler,
+        )
+        return self._finalize_pipeline_result(req_id, res, session_lang, cap, stt_res, _preserve_failed_audio), False
 
     def _build_latency_report(
         self,
@@ -879,10 +1177,21 @@ class VoiceSessionManager:
                 "latency_report": report,
             })
 
+        if status == "chat":
+            reply_txt = res.get("conversational_reply") or message
+            self.speak_acknowledgement("progress", resp_lang, req_id, detail=reply_txt)
+            _emit_final_timing()
+            self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, reply_txt)
+            self._set_ui_status("IDLE", req_id, reply_txt)
+            return True
+
         if status == "waiting_for_confirmation":
             self.state_machine.transition(req_id, VoiceState.CONFIRMATION_REQUIRED, message)
-            # Speak short concise confirmation cue instead of reading long raw multi-step goals aloud (cuts 5-10s TTS block)
-            spoken_q = message if len(message) <= 65 else "Please confirm executing this action."
+            has_maps = bool(res.get("maps_diagnostics"))
+            max_confirm_len = 220 if has_maps else 65
+            spoken_q = res.get("conversational_reply") or (
+                message if len(message) <= max_confirm_len else (message[:max_confirm_len].rsplit(" ", 1)[0] if has_maps else "Please confirm executing this action.")
+            )
             _, tts_ok, _ = self.speak_acknowledgement("confirmation_required", resp_lang, req_id, question=spoken_q)
             _sync_plan_tts("COMPLETED" if tts_ok else "FAILED")
             _emit_final_timing()
@@ -893,9 +1202,12 @@ class VoiceSessionManager:
                 self.state_machine.transition(req_id, VoiceState.EXECUTING, "Executed on device")
             self._set_ui_status("VERIFYING", req_id, "Verifying execution outcome...")
             self.state_machine.transition(req_id, VoiceState.VERIFYING, "Checking device outcome")
-            spoken_msg = re.sub(r"\s*\([a-z0-9_.]+\)", "", message).strip()
-            if len(spoken_msg) > 95:
-                spoken_msg = spoken_msg.split(".")[0][:92].rstrip() + "..."
+            maps_diag = res.get("maps_diagnostics") or {}
+            raw_spoken = res.get("conversational_reply") or message
+            spoken_msg = re.sub(r"\s*\([a-z0-9_.]+\)", "", raw_spoken).strip()
+            max_done_len = 160 if maps_diag else 120
+            if len(spoken_msg) > max_done_len:
+                spoken_msg = spoken_msg.split(".")[0][: max_done_len - 4].rstrip() + "..."
             _, tts_ok, tts_err = self.speak_acknowledgement("completed", resp_lang, req_id, result=spoken_msg)
             _sync_plan_tts("COMPLETED" if tts_ok else "FAILED")
             _emit_final_timing()
@@ -919,14 +1231,29 @@ class VoiceSessionManager:
             if self._last_error_info:
                 self._last_error_info["failure_class"] = "E_STT_OK_EXECUTION_FAILED"
 
+        if status == "waiting_for_user":
+            spoken_help = res.get("conversational_reply") or message
+            self.speak_acknowledgement("confirmation_required", resp_lang, req_id, question=spoken_help)
+            _emit_final_timing()
+            self.state_machine.force_terminal(req_id, VoiceState.COMPLETED, spoken_help)
+            self._set_ui_status("IDLE", req_id, spoken_help)
+            return True
+
         if status == "partial":
             self._set_ui_status("ERROR", req_id, message)
             self.state_machine.force_terminal(req_id, VoiceState.PARTIAL, message)
             self.speak_acknowledgement("partial", resp_lang, req_id, detail=message)
         elif status == "clarification_needed":
-            self._set_ui_status("ERROR", req_id, message)
-            self.state_machine.force_terminal(req_id, VoiceState.NOT_UNDERSTOOD, message)
-            self.speak_acknowledgement("not_understood", resp_lang, req_id)
+            dec = res.get("decision") or {}
+            clar_txt = res.get("conversational_reply") or message
+            if dec.get("decision_type") in {"CLARIFICATION_REQUIRED", "CONTEXT_UPDATE"} and clar_txt:
+                self.state_machine.force_terminal(req_id, VoiceState.NOT_UNDERSTOOD, clar_txt)
+                self.speak_acknowledgement("confirmation_required", resp_lang, req_id, question=clar_txt)
+                self._set_ui_status("IDLE", req_id, clar_txt)
+            else:
+                self._set_ui_status("ERROR", req_id, message)
+                self.state_machine.force_terminal(req_id, VoiceState.NOT_UNDERSTOOD, message)
+                self.speak_acknowledgement("not_understood", resp_lang, req_id)
         elif status == "unsupported":
             self._set_ui_status("ERROR", req_id, message)
             self.state_machine.force_terminal(req_id, VoiceState.UNSUPPORTED, message)

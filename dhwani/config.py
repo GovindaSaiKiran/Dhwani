@@ -26,6 +26,25 @@ ADB_TIMEOUT_SEC: float = float(os.getenv("DHWANI_ADB_TIMEOUT", "6.0"))
 ARTEMIS_TIMEOUT_SEC: float = float(os.getenv("DHWANI_ARTEMIS_TIMEOUT", "180.0"))
 DEV_DIAGNOSTICS: bool = os.getenv("DHWANI_DEV_MODE", "1").strip().lower() in {"1", "true", "yes"}
 
+WAKE_WORD: str = (os.getenv("DHWANI_WAKE_WORD", "meow").strip().lower() or "meow")
+WAKE_WORD_SENSITIVITY: float = max(0.1, min(1.0, float(os.getenv("DHWANI_WAKE_WORD_SENSITIVITY", "0.65"))))
+WAKE_WORD_MODEL_DIR: Path = Path(
+    os.getenv("DHWANI_WAKE_MODEL_DIR", str(WORKSPACE_DIR / ".models" / "vosk-model-small-en-in-0.4"))
+)
+
+
+def get_wake_word(override: str | None = None) -> str:
+    """Return active lowercase wake word (env DHWANI_WAKE_WORD or default 'meow')."""
+    raw = override if (override and override.strip()) else os.getenv("DHWANI_WAKE_WORD", WAKE_WORD)
+    clean = (raw or "meow").strip().lower()
+    return clean or "meow"
+
+
+def get_wake_word_sensitivity(override: float | None = None) -> float:
+    """Return normalized wake-word sensitivity in [0.1, 1.0]."""
+    val = override if override is not None else float(os.getenv("DHWANI_WAKE_WORD_SENSITIVITY", str(WAKE_WORD_SENSITIVITY)))
+    return max(0.1, min(1.0, float(val)))
+
 
 def get_flask_secret_key() -> str:
     """Return configured Flask secret key or a safe ephemeral key."""

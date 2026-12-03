@@ -94,6 +94,14 @@ def _emit_pipeline_event(event_name: str, payload: dict):
             "line": f"[VoiceState] {payload.get('from_state')} -> {payload.get('state')} ({payload.get('detail', '')})",
             "timestamp": ts,
         })
+    elif event_name == "wake_word_state":
+        socketio.emit("wake_word_state", payload)
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "ERROR" if payload.get("status") in {"mic_unavailable", "recognition_failed"} else "WAKE",
+            "line": f"[WakeWord:{payload.get('wake_word', 'meow').upper()}] {payload.get('status')} — {payload.get('detail', '')}",
+            "timestamp": ts,
+        })
     elif event_name == "tts_status":
         st = payload.get("status", "")
         if st in {"speaking", "tts_failed"}:
@@ -123,6 +131,42 @@ def _emit_pipeline_event(event_name: str, payload: dict):
                     "line": f"[Multitask:{st}] {plan.get('execution_route')} | {len(plan.get('completed_steps') or [])}/{plan.get('total_planned_steps', 0)} steps | TTS={plan.get('tts_status', 'PENDING')}",
                     "timestamp": ts,
                 })
+    elif event_name == "ui_observation":
+        snap = payload.get("snapshot") or {}
+        socketio.emit("ui_diagnostics", {"kind": "observation", "request_id": req_id, "step": payload.get("step"), "snapshot": snap})
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "SYS",
+            "line": f"[UI:{snap.get('ui_framework', 'unknown')}] pkg={snap.get('foreground_package')} | elements={snap.get('total_elements', 0)} | quality={snap.get('accessibility_quality', 'unknown')}",
+            "timestamp": ts,
+        })
+    elif event_name == "autonomous_step":
+        tr = payload.get("trace") or {}
+        socketio.emit("ui_diagnostics", {"kind": "step", "request_id": req_id, "step": payload.get("step"), "trace": tr})
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "ARTEMIS" if tr.get("ok") else "ERROR",
+            "line": f"[Auto:{tr.get('risk_level', 'LOW')}] {tr.get('execution_method')} '{tr.get('target_control') or tr.get('intended_outcome')}' -> {tr.get('result_message', '')}",
+            "timestamp": ts,
+        })
+    elif event_name == "safety_pause":
+        socketio.emit("ui_diagnostics", {"kind": "safety_pause", "request_id": req_id, **payload})
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "CONFIRM",
+            "line": f"[SafetyPause] {payload.get('reason', 'verification')}: {payload.get('message', '')}",
+            "timestamp": ts,
+        })
+    elif event_name == "maps_diagnostics":
+        socketio.emit("maps_diagnostics", {"request_id": req_id, **payload})
+        env = payload.get("environment") or {}
+        scr = payload.get("screen") or {}
+        socketio.emit("log_event", {
+            "request_id": req_id,
+            "type": "ADB" if payload.get("ok") else "ERROR",
+            "line": f"[Maps:{payload.get('status', 'unknown')}] pkg={env.get('maps_package', 'maps')} loc={env.get('location_mode')} scr={scr.get('screen_type', '--')} uri={payload.get('intent_uri', '')}",
+            "timestamp": ts,
+        })
 
 
 _last_multitask_plan: dict | None = None
@@ -1623,6 +1667,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <label style="display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:700; color:#475569; cursor:pointer; padding:4px 8px;">
           <input type="checkbox" id="chkVoiceResponses" checked> Voice Responses
         </label>
+        <div id="wakeWordBar" role="region" aria-label="Wake Word Activation Controls" style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; margin-left:4px; padding:3px 10px; border-radius:9999px; border:1px solid #CBD5E1; background:#F8FAFC;">
+          <button id="btnWakeWord" type="button" class="btn-sync" aria-pressed="false" aria-label="Toggle Wake Word Mode">🐱 Wake Word (<span id="wakeWordNameBadge">MEOW</span>): OFF</button>
+          <span id="wakeMicDot" aria-hidden="true" style="width:9px; height:9px; border-radius:50%; background:#94A3B8; display:inline-block;"></span>
+          <span id="wakeWordStatusText" style="font-size:11px; font-weight:700; color:#475569;">Disabled</span>
+        </div>
       </div>
 
       <div class="voice-bar">
@@ -1651,6 +1700,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="hero-headline">
         voice <span class="token-pill mic">🎙️ live</span> every <span class="token-pill device">📱 Galaxy A36</span> action.
       </div>
+
+      <!-- CONVERSATIONAL DIALOGUE TIMELINE (ELDER & SCREEN-READER ACCESSIBLE) -->
+      <section id="conversationCard" class="diag-card" role="region" aria-label="Dhwani Conversation" style="margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div style="font-size:12px; font-weight:800; letter-spacing:0.03em; color:var(--ink-primary);">
+            💬 Dhwani Conversation (<span id="convTopicLabel">general</span>)
+          </div>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button id="btnConvMode" class="btn-sync" aria-pressed="false" aria-label="Start Continuous Voice Conversation">🎙️ Continuous Chat: OFF</button>
+            <button id="btnResetConv" class="btn-sync" aria-label="Reset Conversation Context">↺ Reset Chat</button>
+          </div>
+        </div>
+        <div id="chatMessages" role="log" aria-live="polite" aria-relevant="additions" style="max-height:210px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:6px 4px;">
+          <div style="align-self:flex-start; background:#EFF6FF; border:1px solid #BFDBFE; color:#1E3A8A; padding:8px 12px; border-radius:12px; font-size:14px; max-width:88%;">
+            నమస్తే అండీ! నేను ధ్వని, మీ AI సహాయకుడిని. తెలుగులో గానీ ఇంగ్లీష్ లో గానీ సహజంగా మాట్లాడండి.
+          </div>
+        </div>
+      </section>
 
       <!-- Live Transcribed Speech Unit -->
       <div id="transcriptBox" class="transcript-box">
@@ -1746,8 +1813,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <!-- Sleek Manual Search/Command Bar -->
         <div class="prompt-input-bar">
-          <input type="text" id="promptInput" placeholder="Type prompt (e.g. 'call nanna', 'open zepto')...">
-          <button id="btnRunPrompt" class="btn-run">Run ↵</button>
+          <input type="text" id="promptInput" aria-label="Type message or smartphone command" placeholder="తెలుగులో మాట్లాడండి లేదా టైప్ చేయండి (ఉదా: నమస్తే ధ్వని / open Canva / call nanna)...">
+          <button id="btnRunPrompt" class="btn-run" aria-label="Send message or command">Run ↵</button>
+        </div>
+
+        <!-- Consent-Controlled Accessibility & Conversation Preferences -->
+        <div id="prefsBar" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; font-size:11px; color:#475569;">
+          <label style="display:inline-flex; align-items:center; gap:4px;">
+            Accessibility:
+            <select id="selAccessibility" aria-label="Accessibility Mode" style="font-size:11px; padding:3px 6px; border-radius:8px; border:1px solid #CBD5E1;">
+              <option value="standard">Standard</option>
+              <option value="low_vision">Low Vision / Blind Friendly</option>
+              <option value="elderly_simple">Elderly Simple</option>
+            </select>
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+            <input type="checkbox" id="chkPrefsConsent" aria-label="Consent to save preferences locally">
+            Consent to remember preferences
+          </label>
+          <button id="btnSavePrefs" class="btn-sync" aria-label="Save Preferences">Save Prefs</button>
+          <button id="btnClearPrefs" class="btn-sync" aria-label="Clear Saved Preferences">Clear Prefs</button>
         </div>
       </div>
 
@@ -1787,6 +1872,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <tbody id="mtStepsBody"></tbody>
         </table>
         <div class="diag-kv"><div class="diag-k">Final Outcome</div><div id="mtFinalOutcome" class="diag-v">--</div></div>
+      </div>
+
+      <!-- Universal UI Perception & Safety Diagnostics -->
+      <div id="uiPerceptionCard" class="diag-card" role="region" aria-label="Live Android UI Perception Diagnostics">
+        <div class="mt-header" style="margin-bottom:8px;">
+          <div class="mt-title">👁️ Universal UI Perception &amp; Action Verification</div>
+          <button id="btnObserveUi" type="button" class="prefs-btn" aria-label="Inspect current phone screen">Inspect Live Screen</button>
+        </div>
+        <div class="diag-grid">
+          <div class="diag-kv"><div class="diag-k">Foreground App</div><div id="uiFgApp" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">UI Framework</div><div id="uiFramework" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Accessibility Quality</div><div id="uiAccQuality" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Visible / Interactive</div><div id="uiCounts" class="diag-v">--</div></div>
+        </div>
+        <div class="diag-kv" style="margin-top:6px;">
+          <div class="diag-k">Spoken Accessibility Screen Summary</div>
+          <div id="uiSpokenSummary" class="diag-v">Click "Inspect Live Screen" or run a UI task to inspect active Android screen understanding.</div>
+        </div>
+        <div id="uiSafetyBanner" style="display:none; margin-top:6px; padding:6px 10px; border-radius:8px; background:#FEE2E2; color:#991B1B; font-size:12px; font-weight:700;"></div>
+      </div>
+
+      <!-- API-Free Google Maps & Location Diagnostics -->
+      <div id="mapsDiagnosticsCard" class="diag-card" role="region" aria-label="Google Maps and Location Diagnostics">
+        <div class="mt-header" style="margin-bottom:8px;">
+          <div class="mt-title">🗺️ Google Maps &amp; Location Diagnostics (API-Free)</div>
+          <button id="btnCheckMaps" type="button" class="prefs-btn" aria-label="Check Google Maps and GPS readiness">Check Maps &amp; GPS</button>
+        </div>
+        <div class="diag-grid">
+          <div class="diag-kv"><div class="diag-k">Google Maps App</div><div id="mapsPkgState" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Location / GPS &amp; Perm</div><div id="mapsLocState" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">TalkBack / Accessibility</div><div id="mapsAccState" class="diag-v">--</div></div>
+          <div class="diag-kv"><div class="diag-k">Screen / Nav Status</div><div id="mapsScreenState" class="diag-v">--</div></div>
+        </div>
+        <div class="diag-kv" style="margin-top:6px;">
+          <div class="diag-k">Intent URI &amp; Extracted Candidates</div>
+          <div id="mapsCandidatesSummary" class="diag-v">Click "Check Maps &amp; GPS" or ask for nearby places / directions in Telugu or English.</div>
+        </div>
       </div>
 
       <!-- Stage-by-Stage Execution Trace & Diagnostics -->
@@ -1860,6 +1982,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </section>
 
     </div>
+
+    <!-- DYNAMIC ANDROID APPLICATION INVENTORY & DIAGNOSTICS -->
+    <section id="appInventoryCard" class="card-panel" style="margin-top: 16px;">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>📦 Installed Android Application Inventory</span>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <input id="appSearchInput" type="text" placeholder="Search apps or package ID..." style="font-size:12px; padding:5px 10px; border-radius:9999px; border:1px solid #CBD5E1; min-width:210px;">
+          <button id="btnRefreshApps" class="btn-sync">↻ Refresh Inventory</button>
+        </div>
+      </div>
+      <div class="diag-grid" style="margin-bottom:10px;">
+        <div class="diag-kv"><div class="diag-k">Inventory Device</div><div id="appInvDevice" class="diag-v">--</div></div>
+        <div class="diag-kv"><div class="diag-k">Total Packages</div><div id="appInvTotal" class="diag-v">0</div></div>
+        <div class="diag-kv"><div class="diag-k">Launchable Apps</div><div id="appInvLaunchable" class="diag-v">0</div></div>
+        <div class="diag-kv"><div class="diag-k">Disabled Apps</div><div id="appInvDisabled" class="diag-v">0</div></div>
+        <div class="diag-kv"><div class="diag-k">Freshness &amp; Time</div><div id="appInvFreshness" class="diag-v">--</div></div>
+        <div class="diag-kv"><div class="diag-k">Discovery Status</div><div id="appInvError" class="diag-v">Pending</div></div>
+      </div>
+      <div id="appOpDiag" class="diag-kv" style="margin-bottom:10px; display:none;">
+        <div class="diag-k">Selected App Operation Diagnostics</div>
+        <div id="appOpDiagBody" class="diag-v">--</div>
+      </div>
+      <div style="max-height:240px; overflow-y:auto; border:1px solid var(--border-subtle); border-radius:10px;">
+        <table class="diag-stages">
+          <thead>
+            <tr><th>Display Name</th><th>Package ID</th><th>Launchable</th><th>State</th><th>Type</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="appInventoryBody">
+            <tr><td colspan="6" style="color:#94A3B8;">Connect an Android device and click Refresh Inventory.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
   </div>
 
@@ -2005,6 +2162,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       document.getElementById('diagOutcome').textContent = `${(res.status || '').toUpperCase()}: ${res.message || ''}`;
 
+      if (res.app_operation) {
+        const opBox = document.getElementById('appOpDiag');
+        const opBody = document.getElementById('appOpDiagBody');
+        if (opBox && opBody) {
+          opBox.style.display = 'block';
+          const op = res.app_operation;
+          opBody.textContent =
+            `req=${op.request_id} | label=${op.display_name || '--'} | pkg=${op.package_name || '--'} | ` +
+            `device=${op.device_serial} | method=${op.execution_method} | fg=${op.foreground || '--'} | ` +
+            `verify=${op.verification_evidence || '--'}` +
+            (op.failure_reason ? ` | error=${op.failure_reason}` : '');
+        }
+      }
+
       if (res.task_plan) {
         renderMultitaskPlan(res.task_plan);
       }
@@ -2044,6 +2215,267 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const btnSyncMemory = document.getElementById('btnSyncMemory');
     const confirmationBanner = document.getElementById('confirmationBanner');
     const confirmQuestion = document.getElementById('confirmQuestion');
+    const appSearchInput = document.getElementById('appSearchInput');
+    const btnRefreshApps = document.getElementById('btnRefreshApps');
+    const chatMessages = document.getElementById('chatMessages');
+    const btnConvMode = document.getElementById('btnConvMode');
+    const btnResetConv = document.getElementById('btnResetConv');
+    const btnSavePrefs = document.getElementById('btnSavePrefs');
+    const btnClearPrefs = document.getElementById('btnClearPrefs');
+    let continuousConvActive = false;
+    let wakeWordActive = false;
+    let activeConversationId = 'webui-conv-main';
+    const btnWakeWord = document.getElementById('btnWakeWord');
+    const wakeMicDot = document.getElementById('wakeMicDot');
+    const wakeWordStatusText = document.getElementById('wakeWordStatusText');
+    const wakeWordNameBadge = document.getElementById('wakeWordNameBadge');
+
+    function renderWakeWordUi(data) {
+      if (!data) return;
+      wakeWordActive = !!data.active;
+      const ww = (data.wake_word || 'meow').toUpperCase();
+      if (wakeWordNameBadge) wakeWordNameBadge.textContent = ww;
+      const stLabels = {
+        waiting_for_wake_word: `Waiting for "${ww}"`,
+        wake_word_detected: `Wake word "${ww}" detected!`,
+        listening_for_command: 'Listening for command...',
+        command_captured: 'Command captured',
+        processing: 'Processing command...',
+        executing: 'Executing task...',
+        speaking: 'Speaking response...',
+        returned_to_standby: `Returned to standby (${ww})`,
+        mic_unavailable: 'Microphone unavailable',
+        recognition_failed: 'Recognition failed',
+        disabled: 'Disabled',
+      };
+      const st = data.status || (wakeWordActive ? 'waiting_for_wake_word' : 'disabled');
+      if (wakeWordStatusText) wakeWordStatusText.textContent = stLabels[st] || st;
+      if (wakeMicDot) {
+        if (st === 'mic_unavailable' || st === 'recognition_failed') {
+          wakeMicDot.style.background = '#EF4444';
+        } else if (data.mic_active) {
+          wakeMicDot.style.background = '#10B981';
+        } else if (wakeWordActive) {
+          wakeMicDot.style.background = '#F59E0B';
+        } else {
+          wakeMicDot.style.background = '#94A3B8';
+        }
+      }
+      if (btnWakeWord) {
+        btnWakeWord.setAttribute('aria-pressed', wakeWordActive ? 'true' : 'false');
+        btnWakeWord.textContent = wakeWordActive
+          ? `🐱 Wake Word (${ww}): ON (Disable)`
+          : `🐱 Wake Word (${ww}): OFF`;
+      }
+    }
+
+    if (btnWakeWord) {
+      btnWakeWord.addEventListener('click', () => {
+        if (wakeWordActive) {
+          fetch('/api/wake_word/disable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cancel_active_task: false }) })
+            .then(r => r.json())
+            .then(d => renderWakeWordUi({ active: false, status: 'disabled', wake_word: d.wake_word || 'meow', mic_active: false }));
+          return;
+        }
+        const dev = deviceSelector ? deviceSelector.value : '';
+        fetch('/api/wake_word/enable', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lang: currentLanguage === 'auto' ? 'te-IN' : currentLanguage,
+            voice: currentVoice,
+            device: dev,
+            input_device: micSelector ? micSelector.value : '',
+            output_device: speakerSelector ? speakerSelector.value : '',
+            voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true,
+            conversation_id: activeConversationId,
+          })
+        }).then(r => r.json()).then(d => {
+          if (d && (d.status === 'enabled' || d.status === 'initiated')) {
+            renderWakeWordUi({ active: true, status: 'waiting_for_wake_word', wake_word: d.wake_word || 'meow', mic_active: true });
+          } else if (d && d.message) {
+            appendLog('ERROR', d.message);
+          }
+        });
+      });
+    }
+
+    function appendChatTurn(role, text, badgeLabel = '') {
+      if (!chatMessages || !text) return;
+      const bubble = document.createElement('div');
+      const isUser = role === 'user';
+      bubble.style.alignSelf = isUser ? 'flex-end' : 'flex-start';
+      bubble.style.background = isUser ? '#DCFCE7' : '#EFF6FF';
+      bubble.style.border = isUser ? '1px solid #86EFAC' : '1px solid #BFDBFE';
+      bubble.style.color = isUser ? '#14532D' : '#1E3A8A';
+      bubble.style.padding = '8px 12px';
+      bubble.style.borderRadius = '12px';
+      bubble.style.fontSize = '14px';
+      bubble.style.maxWidth = '88%';
+      bubble.textContent = (badgeLabel ? `[${badgeLabel}] ` : '') + text;
+      chatMessages.appendChild(bubble);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
+    }
+
+    if (btnConvMode) {
+      btnConvMode.addEventListener('click', () => {
+        if (continuousConvActive) {
+          fetch('/api/stop', { method: 'POST' })
+            .then(() => {
+              continuousConvActive = false;
+              btnConvMode.textContent = '🎙️ Continuous Chat: OFF';
+              btnConvMode.setAttribute('aria-pressed', 'false');
+            });
+          return;
+        }
+        const dev = deviceSelector ? deviceSelector.value : '';
+        fetch('/api/listen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lang: currentLanguage === 'auto' ? 'te-IN' : currentLanguage,
+            voice: currentVoice,
+            device: dev,
+            conversation_mode: true,
+            conversation_id: activeConversationId,
+            voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true
+          })
+        }).then(r => r.json()).then(data => {
+          if (data && data.status === 'initiated') {
+            continuousConvActive = true;
+            btnConvMode.textContent = '🎙️ Continuous Chat: ON (Tap to Stop)';
+            btnConvMode.setAttribute('aria-pressed', 'true');
+          }
+        });
+      });
+    }
+
+    if (btnResetConv) {
+      btnResetConv.addEventListener('click', () => {
+        fetch('/api/conversation/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ conversation_id: activeConversationId })
+        }).then(() => {
+          if (chatMessages) chatMessages.innerHTML = '';
+          appendChatTurn('assistant', 'కొత్త సంభాషణ ప్రారంభమైంది. చెప్పండి, నేను ఏమి సహాయం చేయగలను?');
+        });
+      });
+    }
+
+    if (btnSavePrefs) {
+      btnSavePrefs.addEventListener('click', () => {
+        const consented = !!(document.getElementById('chkPrefsConsent') && document.getElementById('chkPrefsConsent').checked);
+        const acc = document.getElementById('selAccessibility') ? document.getElementById('selAccessibility').value : 'standard';
+        fetch('/api/preferences', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            consent_granted: consented,
+            preferred_language: currentLanguage === 'auto' ? 'te-IN' : currentLanguage,
+            preferred_voice: currentVoice,
+            accessibility_mode: acc
+          })
+        }).then(r => r.json()).then(d => {
+          appendLog(d.ok ? 'SYS' : 'ERROR', d.message || 'Preference update finished.');
+        });
+      });
+    }
+
+    if (btnClearPrefs) {
+      btnClearPrefs.addEventListener('click', () => {
+        fetch('/api/preferences/clear', { method: 'POST' })
+          .then(r => r.json())
+          .then(() => {
+            const chk = document.getElementById('chkPrefsConsent');
+            if (chk) chk.checked = false;
+            appendLog('SYS', 'Saved user preferences cleared.');
+          });
+      });
+    }
+
+    socket.on('dialogue_turn', (data) => {
+      if (!data) return;
+      if (data.user_text) appendChatTurn('user', data.user_text);
+      if (data.assistant_text) appendChatTurn('assistant', data.assistant_text, data.decision_type || '');
+    });
+
+    socket.on('conversation_session_state', (data) => {
+      if (!data || !btnConvMode) return;
+      continuousConvActive = !!data.active;
+      btnConvMode.textContent = continuousConvActive ? '🎙️ Continuous Chat: ON (Tap to Stop)' : '🎙️ Continuous Chat: OFF';
+      btnConvMode.setAttribute('aria-pressed', continuousConvActive ? 'true' : 'false');
+    });
+
+    function loadAppInventory(forceRefresh = false) {
+      const q = encodeURIComponent((appSearchInput && appSearchInput.value) ? appSearchInput.value.trim() : '');
+      const url = `/api/apps?q=${q}&force_refresh=${forceRefresh ? '1' : '0'}`;
+      fetch(url)
+        .then(r => r.json())
+        .then(data => {
+          document.getElementById('appInvDevice').textContent = data.device_serial || '--';
+          document.getElementById('appInvTotal').textContent = String(data.total_packages || 0);
+          document.getElementById('appInvLaunchable').textContent = String(data.launchable_apps || 0);
+          document.getElementById('appInvDisabled').textContent = String(data.disabled_apps || 0);
+          const tsStr = data.refreshed_at ? new Date(data.refreshed_at * 1000).toLocaleTimeString() : '--';
+          document.getElementById('appInvFreshness').textContent =
+            `${data.fresh ? 'Fresh' : 'Stale'} | ${tsStr} (${Math.round(data.discovery_ms || 0)}ms)`;
+          document.getElementById('appInvError').textContent = data.error || 'OK';
+
+          const tbody = document.getElementById('appInventoryBody');
+          if (!tbody) return;
+          tbody.innerHTML = '';
+          const apps = data.apps || [];
+          if (!apps.length) {
+            tbody.innerHTML = `<tr><td colspan="6" style="color:#94A3B8;">${escapeHtml(data.error || 'No matching apps found.')}</td></tr>`;
+            return;
+          }
+          apps.forEach(a => {
+            const tr = document.createElement('tr');
+            const st = a.enabled ? 'Enabled' : 'Disabled';
+            const typ = a.third_party ? '3P User' : 'System';
+            tr.innerHTML =
+              `<td>${escapeHtml(a.display_name)}</td>` +
+              `<td>${escapeHtml(a.package_name)}</td>` +
+              `<td>${a.launchable ? '✔ Yes' : '— No'}</td>` +
+              `<td>${escapeHtml(st)}</td>` +
+              `<td>${escapeHtml(typ)}</td>` +
+              `<td style="display:flex; gap:4px;">` +
+              `<button class="btn-sync" onclick="inspectAppPkg('${escapeHtml(a.package_name)}')">Inspect</button>` +
+              (a.launchable && a.enabled ? `<button class="btn-sync" onclick="launchAppPkg('${escapeHtml(a.display_name)}')">Launch</button>` : '') +
+              `</td>`;
+            tbody.appendChild(tr);
+          });
+        })
+        .catch(err => {
+          const el = document.getElementById('appInvError');
+          if (el) el.textContent = err.message;
+        });
+    }
+
+    function inspectAppPkg(pkg) {
+      fetch(`/api/apps/inspect/${encodeURIComponent(pkg)}`)
+        .then(r => r.json())
+        .then(info => {
+          const opBox = document.getElementById('appOpDiag');
+          const opBody = document.getElementById('appOpDiagBody');
+          if (opBox && opBody) {
+            opBox.style.display = 'block';
+            opBody.textContent = `INSPECT ${info.package_name}: version=${info.version_name || '--'} | enabled=${info.enabled !== false} | lock=${!!info.app_lock_enabled} | hidden=${!!info.hidden} | suspended=${!!info.suspended}`;
+          }
+        });
+    }
+
+    function launchAppPkg(name) {
+      if (promptInput) {
+        promptInput.value = `open ${name}`;
+        document.getElementById('btnRunPrompt').click();
+      }
+    }
+
+    if (btnRefreshApps) btnRefreshApps.addEventListener('click', () => loadAppInventory(true));
+    if (appSearchInput) appSearchInput.addEventListener('input', () => loadAppInventory(false));
+    loadAppInventory(false);
 
     const LANG_LABELS = {
       'auto': 'Auto Detect',
@@ -2432,7 +2864,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const lower = cleanPrompt.toLowerCase();
 
       // Intercept STOP / QUIT commands immediately!
-      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
+      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:meow|vinda|winda|binda)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
         stopTask();
         if (onAccepted) onAccepted();
         return;
@@ -2466,7 +2898,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           lang: currentLanguage,
           voice: currentVoice,
           device: selectedDev,
-          request_id: reqId
+          request_id: reqId,
+          conversation_id: activeConversationId
         })
       })
         .then(async r => {
@@ -2702,6 +3135,111 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderMultitaskPlan(plan);
     });
 
+    function renderUiObservation(snap) {
+      if (!snap) return;
+      const card = document.getElementById('uiPerceptionCard');
+      if (card) card.style.display = 'block';
+      const fg = document.getElementById('uiFgApp');
+      const fw = document.getElementById('uiFramework');
+      const aq = document.getElementById('uiAccQuality');
+      const cnt = document.getElementById('uiCounts');
+      const sum = document.getElementById('uiSpokenSummary');
+      const saf = document.getElementById('uiSafetyBanner');
+      if (fg) fg.textContent = snap.foreground_package || '--';
+      if (fw) fw.textContent = snap.ui_framework || 'unknown';
+      if (aq) aq.textContent = `${snap.accessibility_quality || '--'} (${snap.source || 'uiautomator'})`;
+      if (cnt) cnt.textContent = `${snap.total_elements ?? 0} total / ${snap.interactive_count ?? 0} interactive`;
+      if (sum) sum.textContent = snap.spoken_summary_te || snap.spoken_summary_en || 'UI observed.';
+      if (saf) {
+        if (snap.sensitive_screen) {
+          saf.style.display = 'block';
+          saf.textContent = `Security Gate: ${snap.sensitive_reason || 'Protected screen'} (Auto-execution paused)`;
+        } else {
+          saf.style.display = 'none';
+        }
+      }
+    }
+
+    socket.on('ui_diagnostics', (data) => {
+      if (!data) return;
+      if (data.kind === 'observation' && data.snapshot) renderUiObservation(data.snapshot);
+      if (data.kind === 'safety_pause') {
+        const saf = document.getElementById('uiSafetyBanner');
+        const card = document.getElementById('uiPerceptionCard');
+        if (card) card.style.display = 'block';
+        if (saf) {
+          saf.style.display = 'block';
+          saf.textContent = `Safety Pause: ${data.message || data.reason || 'User approval needed'}`;
+        }
+      }
+    });
+
+    const btnObserveUi = document.getElementById('btnObserveUi');
+    if (btnObserveUi) {
+      btnObserveUi.addEventListener('click', async () => {
+        try {
+          const r = await fetch(`/api/ui/observe?force=1&device=${encodeURIComponent(deviceSelect?.value || '')}`);
+          const d = await r.json();
+          if (d.snapshot) renderUiObservation(d.snapshot);
+        } catch (err) {
+          appendLog('ERROR', `UI observe failed: ${err}`);
+        }
+      });
+    }
+
+    function renderMapsDiagnostics(data) {
+      if (!data) return;
+      const env = data.environment || data;
+      const scr = data.screen || {};
+      const pkgEl = document.getElementById('mapsPkgState');
+      const locEl = document.getElementById('mapsLocState');
+      const accEl = document.getElementById('mapsAccState');
+      const scrEl = document.getElementById('mapsScreenState');
+      const sumEl = document.getElementById('mapsCandidatesSummary');
+      if (pkgEl) {
+        pkgEl.textContent = env.maps_installed
+          ? `${env.maps_package || 'com.google.android.apps.maps'} (${env.maps_enabled ? 'Enabled' : 'Disabled'})`
+          : (env.blocker_code || 'Not Installed');
+      }
+      if (locEl) {
+        const locOn = env.location_enabled ? `GPS ON (mode=${env.location_mode})` : `GPS OFF (mode=${env.location_mode ?? '?'})`;
+        const permOn = env.fine_location_granted === true ? 'Fine=Granted' : (env.fine_location_granted === false ? 'Denied' : 'Unknown');
+        locEl.textContent = `${locOn} | ${permOn}`;
+      }
+      if (accEl) {
+        accEl.textContent = env.talkback_active
+          ? 'TalkBack ACTIVE'
+          : (env.accessibility_enabled ? `Accessibility ON (${env.enabled_accessibility_services || 'service'})` : 'Standard');
+      }
+      if (scrEl) {
+        scrEl.textContent = `${scr.screen_type || data.status || 'Ready'}${data.error_code ? ' [' + data.error_code + ']' : ''}`;
+      }
+      if (sumEl) {
+        const cands = (data.candidates || scr.candidates || []).slice(0, 3).map(c => `${c.index}. ${c.name}${c.distance_text ? ' (' + c.distance_text + ')' : ''}`);
+        const parts = [];
+        if (data.intent_uri) parts.push(`URI: ${data.intent_uri}`);
+        if (cands.length) parts.push(`Candidates: ${cands.join(' | ')}`);
+        else if (data.destination || data.selected_place) parts.push(`Target: ${data.destination || data.selected_place}`);
+        else if (env.blocker_message_en) parts.push(`Blocker: ${env.blocker_message_en}`);
+        sumEl.textContent = parts.join(' — ') || data.message || 'Maps environment verified.';
+      }
+    }
+
+    socket.on('maps_diagnostics', (data) => renderMapsDiagnostics(data));
+
+    const btnCheckMaps = document.getElementById('btnCheckMaps');
+    if (btnCheckMaps) {
+      btnCheckMaps.addEventListener('click', async () => {
+        try {
+          const r = await fetch(`/api/maps/status?device=${encodeURIComponent(deviceSelect?.value || '')}`);
+          const d = await r.json();
+          if (d.environment || d.last_diagnostics) renderMapsDiagnostics(d.last_diagnostics || d);
+        } catch (err) {
+          appendLog('ERROR', `Maps check failed: ${err}`);
+        }
+      });
+    }
+
     socket.on('acknowledgement', (data) => {
       if (!data || isStaleEvent(data.request_id)) return;
       appendLog('TTS', `[${data.language} // ${data.stage}] ${data.text}`);
@@ -2747,6 +3285,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     socket.on('speech_decoded', (data) => {
       transcriptText.className = 'transcript-content';
       transcriptText.textContent = `"${data.text}"`;
+    });
+
+    socket.on('wake_word_state', (data) => {
+      renderWakeWordUi(data);
     });
 
     socket.on('routing_state', (data) => {
@@ -2938,22 +3480,33 @@ def _emit_pipeline_event_compat_removed():
     pass
 
 
-def _execute_text_request_worker(prompt: str, lang: str, device: str, req_id: str, confirmed: bool):
-    """Execute text command through DhwaniPipeline and emit Socket.IO telemetry."""
+def _execute_text_request_worker(prompt: str, lang: str, device: str, req_id: str, confirmed: bool, conversation_id: str = "default-conv", user_id: str = "default"):
+    """Execute text turn through DhwaniPipeline (ConversationalEngine + Action Handoff) and emit telemetry."""
     socketio.emit("tx_start", {
         "request_id": req_id,
         "mode": "TEXT",
         "state": "processing",
     })
     try:
-        result = pipeline.process_command(
-            text=prompt,
-            selected_device=device or None,
-            language_hint=lang,
-            request_id=req_id,
-            confirmed=confirmed,
-            emit_event=_emit_pipeline_event,
-        )
+        if confirmed:
+            result = pipeline.process_command(
+                text=prompt,
+                selected_device=device or None,
+                language_hint=lang,
+                request_id=req_id,
+                confirmed=True,
+                emit_event=_emit_pipeline_event,
+            )
+        else:
+            result = pipeline.process_turn(
+                text=prompt,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                selected_device=device or None,
+                language_hint=lang,
+                request_id=req_id,
+                emit_event=_emit_pipeline_event,
+            )
     except Exception as exc:
         result = {
             "request_id": req_id,
@@ -3013,6 +3566,132 @@ def api_health():
 def api_multitask_status():
     """Return latest structured multitask plan snapshot."""
     return jsonify({"plan": _last_multitask_plan})
+
+
+@app.route("/api/apps", methods=["GET"])
+def api_list_apps():
+    """Return cached or freshly discovered Android application inventory for active device."""
+    q = (request.args.get("q") or "").strip().lower()
+    force_refresh = request.args.get("force_refresh") in {"1", "true", "yes"}
+    serial = (request.args.get("device") or TARGET_DEVICE_SERIAL or "").strip()
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(serial or None)
+    if not dev_ok or not target_serial:
+        return jsonify({
+            "device_serial": serial or "",
+            "total_packages": 0,
+            "launchable_apps": 0,
+            "disabled_apps": 0,
+            "fresh": False,
+            "error": dev_msg,
+            "apps": [],
+        }), 200
+
+    inv = pipeline.adb.inventory.get_inventory(target_serial, force_refresh=force_refresh)
+    apps_out = []
+    for rec in inv.packages.values():
+        if q:
+            hay = f"{rec.display_name} {rec.package_name} {' '.join(rec.aliases)}".lower()
+            if q not in hay:
+                continue
+        apps_out.append({
+            "display_name": rec.display_name,
+            "package_name": rec.package_name,
+            "launcher_activity": rec.launcher_activity,
+            "enabled": rec.enabled,
+            "launchable": rec.launchable,
+            "third_party": rec.third_party,
+            "system_app": rec.system_app,
+            "version_name": rec.version_name,
+            "requires_auth_or_lock": rec.requires_auth_or_lock,
+        })
+    # Launchable user apps first, then alphabetical
+    apps_out.sort(key=lambda a: (0 if (a["launchable"] and a["enabled"]) else 1, 0 if a["third_party"] else 1, a["display_name"].lower()))
+    summary = inv.summary_dict()
+    summary["fresh"] = pipeline.adb.inventory.is_fresh(target_serial)
+    summary["apps"] = apps_out
+    return jsonify(summary), 200
+
+
+@app.route("/api/apps/refresh", methods=["POST"])
+def api_refresh_apps():
+    """Force-refresh dynamic Android application inventory."""
+    payload = request.get_json(silent=True) or {}
+    serial = (payload.get("device") or TARGET_DEVICE_SERIAL or "").strip()
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(serial or None)
+    if not dev_ok or not target_serial:
+        return jsonify({"ok": False, "error": dev_msg}), 400
+    inv = pipeline.adb.inventory.get_inventory(target_serial, force_refresh=True)
+    summary = inv.summary_dict()
+    summary["ok"] = inv.error is None
+    summary["fresh"] = True
+    return jsonify(summary), 200
+
+
+@app.route("/api/apps/inspect/<package_name>", methods=["GET"])
+def api_inspect_app(package_name: str):
+    """Inspect live Android package details safely."""
+    serial = (request.args.get("device") or TARGET_DEVICE_SERIAL or "").strip()
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(serial or None)
+    if not dev_ok or not target_serial:
+        return jsonify({"ok": False, "error": dev_msg}), 400
+    info = pipeline.adb.inventory.inspect_package(target_serial, package_name.strip())
+    inv = pipeline.adb.inventory.get_inventory(target_serial)
+    rec = inv.packages.get(package_name.strip())
+    if rec:
+        info["display_name"] = rec.display_name
+        info["launchable"] = rec.launchable
+        info["enabled"] = rec.enabled
+        info["launcher_activity"] = rec.launcher_activity
+    return jsonify(info), 200
+
+
+@app.route("/api/ui/observe", methods=["GET"])
+def api_observe_ui():
+    """Return live app-agnostic UI observation snapshot, screen understanding, and available operations."""
+    serial = (request.args.get("device") or TARGET_DEVICE_SERIAL or "").strip()
+    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(serial or None)
+    if not dev_ok or not target_serial:
+        return jsonify({"ok": False, "error": dev_msg}), 400
+    snap = pipeline.ui.observe_ui(target_serial, force_refresh=force, use_cache=(not force))
+    ops = pipeline.ui.infer_available_operations(snap)
+    return jsonify({
+        "ok": snap.hierarchy_available or bool(snap.visual_elements),
+        "snapshot": snap.summary_dict(),
+        "understanding": snap.understanding.to_dict() if snap.understanding else None,
+        "available_operations": ops,
+    }), 200
+
+
+@app.route("/api/maps/status", methods=["GET"])
+def api_maps_status():
+    """Return live API-free Google Maps package, location, TalkBack, and navigation diagnostics."""
+    serial = (request.args.get("device") or TARGET_DEVICE_SERIAL or "").strip()
+    dev_ok, target_serial, dev_msg = pipeline.adb.resolve_target_device(serial or None)
+    if not dev_ok or not target_serial:
+        return jsonify({"ok": False, "error": dev_msg}), 400
+    env = pipeline.maps.inspect_environment(target_serial)
+    observe_screen = str(request.args.get("observe") or "").strip().lower() in {"1", "true", "yes"}
+    screen_dict = None
+    if observe_screen:
+        st, _ = pipeline.maps.inspect_maps_screen(target_serial, allow_visual_fallback=False)
+        screen_dict = st.to_dict()
+    return jsonify({
+        "ok": env.maps_installed and env.maps_enabled,
+        "device_serial": target_serial,
+        "environment": env.to_dict(),
+        "screen": screen_dict,
+        "maps_state": dict(pipeline._maps_state),
+        "last_diagnostics": dict(pipeline._last_maps_diagnostics),
+    }), 200
+
+
+@app.route("/api/capabilities", methods=["GET"])
+def api_capabilities():
+    """Return Dhwani's structured Daily-Life capability registry and safety matrix."""
+    from dhwani.capabilities import get_capability_matrix
+    caps = get_capability_matrix()
+    return jsonify({"ok": True, "count": len(caps), "capabilities": caps}), 200
 
 
 @app.route("/api/audio/devices", methods=["GET"])
@@ -3097,32 +3776,118 @@ def api_listen():
     input_dev = payload.get("input_device")
     output_dev = payload.get("output_device")
     voice_responses = payload.get("voice_responses_enabled", True)
+    conv_mode = bool(payload.get("conversation_mode", False))
+    wake_mode = bool(payload.get("wake_word_mode", False))
+    wake_word = payload.get("wake_word")
+    wake_sens = payload.get("wake_word_sensitivity")
+    conv_id = payload.get("conversation_id") or "default-conv"
+    uid = payload.get("user_id") or "default"
 
     started, msg = voice_session.start_session(
         lang=lang,
         voice=voice,
         selected_device=device or None,
-        continuous=False,
+        continuous=wake_mode,
         input_device=input_dev,
         output_device=output_dev,
         voice_responses_enabled=bool(voice_responses),
         clicked_at_mono=time.monotonic(),
+        conversation_mode=conv_mode,
+        conversation_id=conv_id,
+        user_id=uid,
+        wake_word_mode=wake_mode,
+        wake_word=wake_word,
+        wake_word_sensitivity=wake_sens,
     )
     if not started:
         return jsonify({"status": "busy", "message": msg}), 429
 
     req_id = voice_session.state_machine.active_request_id or voice_session._pending_request_id
+    mode_tag = "WAKE_WORD" if wake_mode else ("CONVERSATION" if conv_mode else "ONE_SHOT")
     return jsonify({
         "status": "initiated",
         "request_id": req_id,
-        "mode": f"ONE_SHOT_{lang}_{voice}",
+        "mode": f"{mode_tag}_{lang}_{voice}",
         "mic_active": True,
-        "ui_status": "LISTENING",
+        "ui_status": "WAKE_WORD_STANDBY" if wake_mode else "LISTENING",
         "lang": lang,
         "voice": voice,
-        "continuous": False,
+        "continuous": conv_mode or wake_mode,
+        "wake_word_mode": wake_mode,
+        "wake_word": voice_session._wake_word,
+        "conversation_mode": conv_mode,
+        "conversation_id": conv_id,
         "voice_state": voice_session.state_machine.state.value,
     }), 202
+
+
+@app.route("/api/wake_word/enable", methods=["POST"])
+def api_wake_word_enable():
+    """Explicitly enable local Meow wake-word standby mode (never auto-enabled at startup)."""
+    voice_session.pipeline = pipeline
+    if voice_session.is_active() or voice_session._mic_active or pipeline.is_busy() or execution_lock.locked():
+        return jsonify({"status": "busy", "message": "Voice or command pipeline is already active."}), 429
+
+    payload = request.get_json(silent=True) or {} if request.is_json else {}
+    lang = payload.get("lang") or "te-IN"
+    voice = payload.get("voice") or "Lakshmi"
+    device = payload.get("device") or TARGET_DEVICE_SERIAL
+    input_dev = payload.get("input_device")
+    output_dev = payload.get("output_device")
+    voice_responses = payload.get("voice_responses_enabled", True)
+    wake_word = payload.get("wake_word")
+    wake_sens = payload.get("wake_word_sensitivity")
+    conv_id = payload.get("conversation_id") or "default-conv"
+    uid = payload.get("user_id") or "default"
+
+    started, msg = voice_session.start_session(
+        lang=lang,
+        voice=voice,
+        selected_device=device or None,
+        continuous=True,
+        input_device=input_dev,
+        output_device=output_dev,
+        voice_responses_enabled=bool(voice_responses),
+        clicked_at_mono=time.monotonic(),
+        conversation_id=conv_id,
+        user_id=uid,
+        wake_word_mode=True,
+        wake_word=wake_word,
+        wake_word_sensitivity=wake_sens,
+    )
+    if not started:
+        return jsonify({"status": "busy", "message": msg}), 429
+    return jsonify({
+        "status": "enabled",
+        "wake_word_mode": True,
+        "wake_word": voice_session._wake_word,
+        "mic_active": True,
+        "ui_status": "WAKE_WORD_STANDBY",
+        "message": msg,
+    }), 202
+
+
+@app.route("/api/wake_word/disable", methods=["POST"])
+def api_wake_word_disable():
+    """Disable Wake Word monitoring without blindly cancelling an unrelated ongoing task."""
+    payload = request.get_json(silent=True) or {} if request.is_json else {}
+    cancel_task = bool(payload.get("cancel_active_task", False))
+    res = voice_session.disable_wake_word_mode(cancel_active_task=cancel_task)
+    return jsonify(res), 200
+
+
+@app.route("/api/wake_word/status", methods=["GET"])
+def api_wake_word_status():
+    st = voice_session.get_status()
+    return jsonify({
+        "wake_word_mode": st.get("wake_word_mode", False),
+        "wake_word": st.get("wake_word", "meow"),
+        "sensitivity": st.get("wake_word_sensitivity", 0.65),
+        "status": st.get("wake_word_status", "disabled"),
+        "mic_active": st.get("mic_active", False),
+        "voice_state": st.get("state", "IDLE"),
+        "stats": st.get("wake_word_stats", {}),
+    }), 200
 
 
 @app.route("/api/voice/stop", methods=["POST"])
@@ -3143,6 +3908,8 @@ def api_simulate():
     req_id = request.args.get("request_id") or payload.get("request_id") or str(uuid.uuid4())[:12]
     confirmed = bool(payload.get("confirmed", False))
     sync_mode = (request.args.get("sync") in {"1", "true"}) or bool(payload.get("sync", False))
+    conv_id = payload.get("conversation_id") or "default-conv"
+    user_id = payload.get("user_id") or "default"
 
     prompt = prompt.strip()
     if not prompt:
@@ -3150,7 +3917,7 @@ def api_simulate():
 
     # Immediate stop/cancel interception
     if re.search(
-        r"^(?:(?:hey\s+|hi\s+|hello\s+)?(?:vinda|winda|binda)\s+)?"
+        r"^(?:(?:hey\s+|hi\s+|hello\s+)?(?:meow|vinda|winda|binda)\s+)?"
         r"(?:stop|quit|cancel|abort|halt|never\s*mind|exit|kill|terminate|"
         r"ruk|roko|aapu|aapandi|band\s*karo|band\s*kara|thambva|"
         r"ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)"
@@ -3173,14 +3940,25 @@ def api_simulate():
         }), 429
 
     if sync_mode:
-        result = pipeline.process_command(
-            text=prompt,
-            selected_device=device or None,
-            language_hint=lang,
-            request_id=req_id,
-            confirmed=confirmed,
-            emit_event=_emit_pipeline_event,
-        )
+        if confirmed:
+            result = pipeline.process_command(
+                text=prompt,
+                selected_device=device or None,
+                language_hint=lang,
+                request_id=req_id,
+                confirmed=True,
+                emit_event=_emit_pipeline_event,
+            )
+        else:
+            result = pipeline.process_turn(
+                text=prompt,
+                conversation_id=conv_id,
+                user_id=user_id,
+                selected_device=device or None,
+                language_hint=lang,
+                request_id=req_id,
+                emit_event=_emit_pipeline_event,
+            )
         if isinstance(result.get("task_plan"), dict):
             result["task_plan"]["tts_status"] = "SKIPPED"
             socketio.emit("task_plan_update", {"request_id": req_id, "plan": result["task_plan"]})
@@ -3189,17 +3967,62 @@ def api_simulate():
 
     thread = threading.Thread(
         target=_execute_text_request_worker,
-        args=(prompt, lang, device, req_id, confirmed),
+        args=(prompt, lang, device, req_id, confirmed, conv_id, user_id),
         daemon=True,
     )
     thread.start()
     return jsonify({
         "status": "initiated",
         "request_id": req_id,
+        "conversation_id": conv_id,
         "prompt": prompt,
         "lang": lang,
         "device": device,
     }), 202
+
+
+@app.route("/api/conversation/reset", methods=["POST"])
+def api_conversation_reset():
+    """Reset short-term dialogue context and pending tasks for one conversation."""
+    payload = request.get_json(silent=True) or {}
+    conv_id = payload.get("conversation_id") or "default-conv"
+    user_id = payload.get("user_id") or "default"
+    pipeline.pending.clear()
+    ctx = pipeline.dialogue.reset_conversation(conv_id, user_id=user_id)
+    return jsonify({"ok": True, "conversation_id": ctx.conversation_id, "generation": ctx.generation}), 200
+
+
+@app.route("/api/conversation/history", methods=["GET"])
+def api_conversation_history():
+    """Inspect bounded short-term dialogue history for a conversation."""
+    conv_id = request.args.get("conversation_id") or "default-conv"
+    user_id = request.args.get("user_id") or "default"
+    ctx = pipeline.dialogue.get_context(conv_id, user_id=user_id)
+    return jsonify(ctx.to_prompt_summary()), 200
+
+
+@app.route("/api/preferences", methods=["GET", "POST"])
+def api_preferences():
+    """Inspect or consent-update long-term accessibility/voice preferences."""
+    user_id = request.args.get("user_id") or ((request.get_json(silent=True) or {}).get("user_id") if request.is_json else None) or "default"
+    if request.method == "GET":
+        return jsonify({"ok": True, "preferences": pipeline.preferences.get_preferences(user_id)}), 200
+    payload = request.get_json(silent=True) or {}
+    ok, prefs, msg = pipeline.preferences.update_preferences(
+        payload,
+        user_id=user_id,
+        consented=payload.get("consent_granted"),
+    )
+    return jsonify({"ok": ok, "preferences": prefs, "message": msg}), (200 if ok else 400)
+
+
+@app.route("/api/preferences/clear", methods=["POST"])
+def api_preferences_clear():
+    """Clear stored long-term preferences for user."""
+    payload = request.get_json(silent=True) or {}
+    user_id = payload.get("user_id") or "default"
+    prefs = pipeline.preferences.clear_preferences(user_id=user_id)
+    return jsonify({"ok": True, "preferences": prefs}), 200
 
 
 @app.route("/api/confirm", methods=["POST"])

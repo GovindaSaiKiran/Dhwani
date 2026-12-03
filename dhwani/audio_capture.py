@@ -10,7 +10,7 @@ import os
 import queue
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 import wave
 
 import numpy as np
@@ -297,12 +297,102 @@ def _resample_int16(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.nda
     return np.clip(resampled, -32768, 32767).astype(np.int16)
 
 
+@dataclass
+class WakeCaptureResult:
+    """Outcome of one local wake-word monitoring cycle (Pattern A pause vs Pattern B combined)."""
+
+    ok: bool
+    pattern: str  # "A" (wake only) | "B" (wake + immediate command) | "stopped" | "suppressed" | "error"
+    wake_event: dict | None = None
+    capture: CaptureResult | None = None
+    reason: str = ""
+    error: str | None = None
+    mic_init_ms: float = 0.0
+    timings_mono: dict[str, float] = field(default_factory=dict)
+
+
 class AudioManager:
     """Thread-safe microphone capture & speaker playback manager."""
 
     def __init__(self, half_duplex: HalfDuplexGate | None = None):
         self.half_duplex = half_duplex or HalfDuplexGate()
         self._capture_lock = threading.Lock()
+
+    def _open_input_stream(
+        self,
+        desired_rate: int,
+        desired_channels: int,
+        chunk_duration_ms: int,
+        input_device: int | str | None,
+        audio_q: queue.Queue,
+        overflow_box: list[int],
+        stream_factory=None,
+    ) -> tuple[Any, int, int, CaptureResult | None]:
+        """Open sounddevice (or injected) InputStream with automatic native-rate fallback."""
+        use_callback = stream_factory is None
+        factory = stream_factory or sd.InputStream
+
+        def _audio_callback(indata, frames, time_info, status):
+            if status and getattr(status, "input_overflow", False):
+                overflow_box[0] += 1
+            try:
+                audio_q.put_nowait(indata.copy())
+            except queue.Full:
+                overflow_box[0] += 1
+
+        def _try_open(rate: int, ch: int):
+            kwargs = {
+                "samplerate": rate,
+                "channels": ch,
+                "dtype": "int16",
+                "blocksize": max(160, int(rate * chunk_duration_ms / 1000.0)),
+            }
+            if input_device is not None and input_device != "":
+                kwargs["device"] = int(input_device) if str(input_device).isdigit() else input_device
+            if use_callback:
+                kwargs["callback"] = _audio_callback
+            return factory(**kwargs)
+
+        dev_arg = None
+        if input_device not in (None, ""):
+            dev_arg = int(input_device) if str(input_device).isdigit() else input_device
+
+        last_exc: Exception | None = None
+        try:
+            stream = _try_open(desired_rate, desired_channels)
+            return stream, desired_rate, desired_channels, None
+        except Exception as first_exc:
+            last_exc = first_exc
+            if use_callback:
+                try:
+                    dev_info = sd.query_devices(dev_arg, "input")
+                    native_rate = int(dev_info.get("default_samplerate", 44100))
+                    max_in_ch = int(dev_info.get("max_input_channels", 1))
+                except Exception:
+                    native_rate = 44100
+                    max_in_ch = 2
+
+                fallback_attempts: list[tuple[int, int]] = []
+                if (native_rate, desired_channels) != (desired_rate, desired_channels):
+                    fallback_attempts.append((native_rate, desired_channels))
+                if max_in_ch >= 2:
+                    fallback_attempts.append((desired_rate, 2))
+                    if native_rate != desired_rate:
+                        fallback_attempts.append((native_rate, 2))
+
+                for rate_try, ch_try in fallback_attempts:
+                    try:
+                        stream = _try_open(rate_try, ch_try)
+                        return stream, rate_try, ch_try, None
+                    except Exception as exc:
+                        last_exc = exc
+
+        exc = last_exc or RuntimeError("Unable to open microphone stream.")
+        msg = str(exc)
+        lower = msg.lower()
+        reason = "mic_unavailable" if ("no default input device" in lower or "invalid device" in lower or "not found" in lower) else "stream_error"
+        err_prefix = "Microphone unavailable" if reason == "mic_unavailable" else "Failed to open microphone stream"
+        return None, desired_rate, desired_channels, CaptureResult(False, None, reason, error=f"{err_prefix}: {msg}")
 
     @staticmethod
     def list_devices() -> dict:
@@ -372,6 +462,278 @@ class AudioManager:
         finally:
             self._capture_lock.release()
 
+    def _finalize_wav(
+        self,
+        output_path: str,
+        audio: np.ndarray,
+        capture_rate: int,
+        cfg: VADConfig,
+        vad: VADProcessor,
+        overflow_count: int,
+        timings: dict[str, float],
+    ) -> CaptureResult:
+        """Trim trailing silence safely, resample to target rate, write WAV & validate header."""
+        if vad.stop_reason == "endpoint_detected" and vad.trailing_silence_s > 0.25:
+            trim_s = vad.trailing_silence_s - 0.25
+            trim_samples = int(trim_s * capture_rate)
+            min_keep = int(vad.cfg.min_utterance_s * capture_rate)
+            if trim_samples > 0 and (len(audio) - trim_samples) >= min_keep:
+                audio = audio[:-trim_samples]
+        if capture_rate != cfg.sample_rate:
+            audio = _resample_int16(audio, capture_rate, cfg.sample_rate)
+
+        dur = len(audio) / float(cfg.sample_rate)
+        if dur < cfg.min_utterance_s:
+            return CaptureResult(
+                False, None, "speech_too_short",
+                duration_s=dur,
+                speech_detected=True,
+                noise_floor_rms=vad.noise_floor,
+                peak_rms=vad.peak_rms,
+                overflow_count=overflow_count,
+                timings_mono=timings,
+                error="Captured speech was too short.",
+            )
+
+        sf.write(output_path, audio, cfg.sample_rate, subtype="PCM_16")
+        if not os.path.exists(output_path) or os.path.getsize(output_path) <= 44:
+            return CaptureResult(
+                False, None, "buffer_error",
+                duration_s=dur,
+                speech_detected=True,
+                timings_mono=timings,
+                error="Finalized WAV file was missing or empty.",
+            )
+
+        with wave.open(output_path, "rb") as wf:
+            wav_ch = wf.getnchannels()
+            wav_sr = wf.getframerate()
+            wav_frames = wf.getnframes()
+            wav_sw = wf.getsampwidth()
+        if wav_ch != 1 or wav_sr != cfg.sample_rate or wav_sw != 2 or wav_frames <= 0:
+            return CaptureResult(
+                False, None, "buffer_error",
+                duration_s=dur,
+                speech_detected=True,
+                timings_mono=timings,
+                error=f"Malformed WAV header (ch={wav_ch}, sr={wav_sr}, width={wav_sw}, frames={wav_frames}).",
+            )
+
+        timings["audio_buffer_finalized"] = time.monotonic()
+        return CaptureResult(
+            True,
+            output_path,
+            vad.stop_reason or "endpoint_detected",
+            duration_s=dur,
+            speech_detected=True,
+            noise_floor_rms=vad.noise_floor,
+            peak_rms=vad.peak_rms,
+            clipped=vad.clipped,
+            sample_rate=wav_sr,
+            channels=wav_ch,
+            frames=wav_frames,
+            wav_bytes=os.path.getsize(output_path),
+            overflow_count=overflow_count,
+            timings_mono=timings,
+        )
+
+    def monitor_wake_word_or_command(
+        self,
+        spotter: Any,
+        command_output_path: str,
+        config: VADConfig | None = None,
+        input_device: int | str | None = None,
+        stop_event: threading.Event | None = None,
+        on_mic_ready: Callable[[], None] | None = None,
+        on_wake_detected: Callable[[dict], None] | None = None,
+        on_command_speech_start: Callable[[], None] | None = None,
+        post_wake_continuation_s: float = 0.65,
+        stream_factory=None,
+    ) -> WakeCaptureResult:
+        """Continuously monitor locally in RAM for wake word, handing off Pattern A or B seamlessly."""
+        cfg = config or VADConfig(no_speech_timeout_s=8.0)
+        if not self.half_duplex.wait_until_clear(stop_event=stop_event):
+            return WakeCaptureResult(False, "stopped", reason="Stopped while waiting for TTS playback.")
+
+        if not self._capture_lock.acquire(blocking=False):
+            return WakeCaptureResult(False, "error", reason="mic_busy", error="Microphone is currently busy.")
+
+        try:
+            timings: dict[str, float] = {"standby_started": time.monotonic()}
+            audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
+            overflow_box = [0]
+            use_callback = stream_factory is None
+            stream, capture_rate, _, err_cap = self._open_input_stream(
+                desired_rate=16000,
+                desired_channels=1,
+                chunk_duration_ms=cfg.chunk_duration_ms,
+                input_device=input_device,
+                audio_q=audio_q,
+                overflow_box=overflow_box,
+                stream_factory=stream_factory,
+            )
+            if stream is None:
+                return WakeCaptureResult(
+                    False,
+                    "error",
+                    reason=err_cap.reason if err_cap else "stream_error",
+                    error=err_cap.error if err_cap else "Microphone unavailable.",
+                    timings_mono=timings,
+                )
+
+            spotter.reset()
+            chunk_frames_src = max(160, int(capture_rate * cfg.chunk_duration_ms / 1000.0))
+            tail_chunks_needed = max(2, int(math.ceil(post_wake_continuation_s * 1000.0 / cfg.chunk_duration_ms)))
+            # Keep only transient rolling 0.4s tail in RAM; zero persistent standby buffers
+            standby_ring: deque[np.ndarray] = deque(maxlen=4)
+            noise_floor = 45.0
+
+            def _read_next_chunk() -> tuple[np.ndarray | None, str | None]:
+                if use_callback:
+                    try:
+                        raw = audio_q.get(timeout=0.10)
+                    except queue.Empty:
+                        if not getattr(stream, "active", True):
+                            return None, "Microphone stream became inactive unexpectedly."
+                        return None, ""
+                else:
+                    try:
+                        raw, overflowed = stream.read(chunk_frames_src)
+                        if overflowed:
+                            overflow_box[0] += 1
+                    except Exception as exc:
+                        return None, f"Microphone read error: {exc}"
+                arr = np.asarray(raw)
+                if arr.ndim > 1 and arr.shape[1] > 1:
+                    flat = np.mean(arr.astype(np.float32), axis=1).astype(np.int16)
+                else:
+                    flat = arr.astype(np.int16).reshape(-1)
+                return flat, None
+
+            wake_ev = None
+            mic_init_ms = 0.0
+            with stream:
+                timings["mic_initialized"] = time.monotonic()
+                mic_init_ms = (timings["mic_initialized"] - timings["standby_started"]) * 1000.0
+                if on_mic_ready:
+                    on_mic_ready()
+
+                # Phase 1: Local standby wake monitoring (zero cloud streaming, discards old RAM buffers)
+                while True:
+                    if stop_event and stop_event.is_set():
+                        return WakeCaptureResult(False, "stopped", reason="stopped_by_user", mic_init_ms=mic_init_ms, timings_mono=timings)
+                    if self.half_duplex.is_suppressed():
+                        return WakeCaptureResult(False, "suppressed", reason="tts_suppressed", mic_init_ms=mic_init_ms, timings_mono=timings)
+
+                    flat_src, read_err = _read_next_chunk()
+                    if read_err is not None and read_err != "":
+                        return WakeCaptureResult(False, "error", reason="device_disconnected", error=read_err, mic_init_ms=mic_init_ms, timings_mono=timings)
+                    if flat_src is None:
+                        continue
+
+                    flat_16k = _resample_int16(flat_src, capture_rate, 16000) if capture_rate != 16000 else flat_src
+                    rms = calculate_rms(flat_16k)
+                    if rms < max(80.0, noise_floor * 2.0):
+                        noise_floor = 0.92 * noise_floor + 0.08 * rms
+                    standby_ring.append(flat_16k)
+
+                    ev = spotter.feed_chunk(flat_16k)
+                    if ev and ev.detected:
+                        wake_ev = ev
+                        timings["wake_detected"] = time.monotonic()
+                        if on_wake_detected:
+                            on_wake_detected(ev.to_dict())
+                        break
+
+                # Phase 2: Post-wake continuation window on the SAME open stream (distinguishes Pattern A vs Pattern B!)
+                tail_buf: list[np.ndarray] = []
+                cont_speech_frames = 0
+                cont_thresh = max(cfg.min_start_rms, noise_floor * 1.9 + 35.0)
+                for _ in range(tail_chunks_needed):
+                    if stop_event and stop_event.is_set():
+                        return WakeCaptureResult(False, "stopped", wake_event=wake_ev.to_dict(), reason="stopped_after_wake", mic_init_ms=mic_init_ms, timings_mono=timings)
+                    flat_src, read_err = _read_next_chunk()
+                    if read_err:
+                        return WakeCaptureResult(False, "error", wake_event=wake_ev.to_dict(), reason="device_disconnected", error=read_err, mic_init_ms=mic_init_ms, timings_mono=timings)
+                    if flat_src is None:
+                        continue
+                    flat_16k = _resample_int16(flat_src, capture_rate, 16000) if capture_rate != 16000 else flat_src
+                    tail_buf.append(flat_16k)
+                    if calculate_rms(flat_16k) >= cont_thresh:
+                        cont_speech_frames += 1
+
+                # Pattern A: User paused after "Meow" -> return cleanly to speak prompt + capture command
+                if cont_speech_frames < 2:
+                    standby_ring.clear()
+                    return WakeCaptureResult(
+                        True,
+                        "A",
+                        wake_event=wake_ev.to_dict(),
+                        capture=None,
+                        reason="wake_only_pause",
+                        mic_init_ms=mic_init_ms,
+                        timings_mono=timings,
+                    )
+
+                # Pattern B: User kept speaking immediately ("Meow, open WhatsApp") -> continue seamlessly on SAME stream!
+                if on_command_speech_start:
+                    on_command_speech_start()
+                vad_cfg = VADConfig(
+                    sample_rate=16000,
+                    channels=1,
+                    chunk_duration_ms=cfg.chunk_duration_ms,
+                    warmup_ms=0,
+                    calibration_ms=1,
+                    min_start_rms=cfg.min_start_rms,
+                    min_end_rms=cfg.min_end_rms,
+                    start_multiplier=cfg.start_multiplier,
+                    end_multiplier=cfg.end_multiplier,
+                    min_speech_frames=1,
+                    min_utterance_s=cfg.min_utterance_s,
+                    silence_duration_s=cfg.silence_duration_s,
+                    no_speech_timeout_s=cfg.no_speech_timeout_s,
+                    max_record_timeout_s=cfg.max_record_timeout_s,
+                )
+                vad = VADProcessor(vad_cfg)
+                vad.noise_floor = noise_floor
+                vad.calibrated = True
+                vad.speech_started = True
+                # Keep pre-roll safely WITHOUT clipping word right after "Meow"
+                for ch_pre in list(standby_ring)[-2:]:
+                    vad.recorded_chunks.append(ch_pre)
+                    vad.speech_duration_s += len(ch_pre) / 16000.0
+                for ch_t in tail_buf:
+                    if vad.process_chunk(ch_t):
+                        break
+
+                while not vad.done:
+                    if stop_event and stop_event.is_set():
+                        return WakeCaptureResult(False, "stopped", wake_event=wake_ev.to_dict(), reason="stopped_in_pattern_b", mic_init_ms=mic_init_ms, timings_mono=timings)
+                    flat_src, read_err = _read_next_chunk()
+                    if read_err:
+                        return WakeCaptureResult(False, "error", wake_event=wake_ev.to_dict(), reason="device_disconnected", error=read_err, mic_init_ms=mic_init_ms, timings_mono=timings)
+                    if flat_src is None:
+                        continue
+                    flat_16k = _resample_int16(flat_src, capture_rate, 16000) if capture_rate != 16000 else flat_src
+                    if vad.process_chunk(flat_16k):
+                        break
+
+                timings["recording_ended"] = time.monotonic()
+                cmd_audio = vad.get_audio()
+                cap_res = self._finalize_wav(command_output_path, cmd_audio, 16000, vad_cfg, vad, overflow_box[0], timings)
+                return WakeCaptureResult(
+                    cap_res.ok,
+                    "B" if cap_res.ok else "error",
+                    wake_event=wake_ev.to_dict(),
+                    capture=cap_res,
+                    reason=cap_res.reason,
+                    error=cap_res.error,
+                    mic_init_ms=mic_init_ms,
+                    timings_mono=timings,
+                )
+        finally:
+            self._capture_lock.release()
+
     def _record_locked(
         self,
         output_path: str,
@@ -383,79 +745,24 @@ class AudioManager:
         stream_factory,
     ) -> CaptureResult:
         timings: dict[str, float] = {"capture_started": time.monotonic()}
-        capture_rate = cfg.sample_rate
-        capture_channels = max(1, int(cfg.channels))
         use_callback = stream_factory is None
-        factory = stream_factory or sd.InputStream
-
         audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         overflow_box = [0]
 
-        def _audio_callback(indata, frames, time_info, status):
-            if status and getattr(status, "input_overflow", False):
-                overflow_box[0] += 1
-            try:
-                audio_q.put_nowait(indata.copy())
-            except queue.Full:
-                overflow_box[0] += 1
-
-        def _open_stream(rate: int, ch: int):
-            kwargs = {
-                "samplerate": rate,
-                "channels": ch,
-                "dtype": "int16",
-                "blocksize": max(160, int(rate * cfg.chunk_duration_ms / 1000.0)),
-            }
-            if input_device is not None and input_device != "":
-                kwargs["device"] = int(input_device) if str(input_device).isdigit() else input_device
-            if use_callback:
-                kwargs["callback"] = _audio_callback
-            return factory(**kwargs)
-
         stream = None
         try:
-            # Fast path: open preferred 16kHz/mono directly without extra query_devices latency
-            dev_arg = None
-            if input_device not in (None, ""):
-                dev_arg = int(input_device) if str(input_device).isdigit() else input_device
-
-            last_exc: Exception | None = None
-            try:
-                stream = _open_stream(capture_rate, capture_channels)
-            except Exception as first_exc:
-                last_exc = first_exc
-                if use_callback:
-                    try:
-                        dev_info = sd.query_devices(dev_arg, "input")
-                        native_rate = int(dev_info.get("default_samplerate", 44100))
-                        max_in_ch = int(dev_info.get("max_input_channels", 1))
-                    except Exception:
-                        native_rate = 44100
-                        max_in_ch = 2
-
-                    fallback_attempts: list[tuple[int, int]] = []
-                    if (native_rate, capture_channels) != (capture_rate, capture_channels):
-                        fallback_attempts.append((native_rate, capture_channels))
-                    if max_in_ch >= 2:
-                        fallback_attempts.append((capture_rate, 2))
-                        if native_rate != capture_rate:
-                            fallback_attempts.append((native_rate, 2))
-
-                    for rate_try, ch_try in fallback_attempts:
-                        try:
-                            stream = _open_stream(rate_try, ch_try)
-                            capture_rate = rate_try
-                            capture_channels = ch_try
-                            break
-                        except Exception as exc:
-                            last_exc = exc
-            if stream is None:
-                exc = last_exc or RuntimeError("Unable to open microphone stream.")
-                msg = str(exc)
-                lower = msg.lower()
-                if "no default input device" in lower or "invalid device" in lower or "not found" in lower:
-                    return CaptureResult(False, None, "mic_unavailable", error=f"Microphone unavailable: {msg}", timings_mono=timings)
-                return CaptureResult(False, None, "stream_error", error=f"Failed to open microphone stream: {msg}", timings_mono=timings)
+            stream, capture_rate, capture_channels, err_cap = self._open_input_stream(
+                desired_rate=cfg.sample_rate,
+                desired_channels=max(1, int(cfg.channels)),
+                chunk_duration_ms=cfg.chunk_duration_ms,
+                input_device=input_device,
+                audio_q=audio_q,
+                overflow_box=overflow_box,
+                stream_factory=stream_factory,
+            )
+            if stream is None and err_cap is not None:
+                err_cap.timings_mono = timings
+                return err_cap
 
             vad_cfg = VADConfig(
                 sample_rate=capture_rate,
@@ -518,7 +825,6 @@ class AudioManager:
                         try:
                             samples = audio_q.get(timeout=0.05)
                         except queue.Empty:
-                            # Re-check driver liveness & timeouts while waiting
                             if not getattr(stream, "active", True):
                                 return CaptureResult(
                                     False, None, "device_disconnected",
@@ -576,72 +882,7 @@ class AudioManager:
                     error="No speech detected before timeout.",
                 )
 
-            audio = vad.get_audio()
-            # Keep max ~250ms trailing silence for clean word decay (avoid uploading 650ms+ dead tail to STT)
-            if vad.stop_reason == "endpoint_detected" and vad.trailing_silence_s > 0.25:
-                trim_s = vad.trailing_silence_s - 0.25
-                trim_samples = int(trim_s * capture_rate)
-                min_keep = int(vad_cfg.min_utterance_s * capture_rate)
-                if trim_samples > 0 and (len(audio) - trim_samples) >= min_keep:
-                    audio = audio[:-trim_samples]
-            if capture_rate != cfg.sample_rate:
-                audio = _resample_int16(audio, capture_rate, cfg.sample_rate)
-
-            dur = len(audio) / float(cfg.sample_rate)
-            if dur < cfg.min_utterance_s:
-                return CaptureResult(
-                    False, None, "speech_too_short",
-                    duration_s=dur,
-                    speech_detected=True,
-                    noise_floor_rms=vad.noise_floor,
-                    peak_rms=vad.peak_rms,
-                    overflow_count=overflow_box[0],
-                    timings_mono=timings,
-                    error="Captured speech was too short.",
-                )
-
-            sf.write(output_path, audio, cfg.sample_rate, subtype="PCM_16")
-            if not os.path.exists(output_path) or os.path.getsize(output_path) <= 44:
-                return CaptureResult(
-                    False, None, "buffer_error",
-                    duration_s=dur,
-                    speech_detected=True,
-                    timings_mono=timings,
-                    error="Finalized WAV file was missing or empty.",
-                )
-
-            with wave.open(output_path, "rb") as wf:
-                wav_ch = wf.getnchannels()
-                wav_sr = wf.getframerate()
-                wav_frames = wf.getnframes()
-                wav_sw = wf.getsampwidth()
-            if wav_ch != 1 or wav_sr != cfg.sample_rate or wav_sw != 2 or wav_frames <= 0:
-                return CaptureResult(
-                    False, None, "buffer_error",
-                    duration_s=dur,
-                    speech_detected=True,
-                    timings_mono=timings,
-                    error=f"Malformed WAV header (ch={wav_ch}, sr={wav_sr}, width={wav_sw}, frames={wav_frames}).",
-                )
-
-            timings["audio_buffer_finalized"] = time.monotonic()
-            wav_bytes = os.path.getsize(output_path)
-            return CaptureResult(
-                True,
-                output_path,
-                vad.stop_reason or "endpoint_detected",
-                duration_s=dur,
-                speech_detected=True,
-                noise_floor_rms=vad.noise_floor,
-                peak_rms=vad.peak_rms,
-                clipped=vad.clipped,
-                sample_rate=wav_sr,
-                channels=wav_ch,
-                frames=wav_frames,
-                wav_bytes=wav_bytes,
-                overflow_count=overflow_box[0],
-                timings_mono=timings,
-            )
+            return self._finalize_wav(output_path, vad.get_audio(), capture_rate, cfg, vad, overflow_box[0], timings)
         except Exception as exc:
             return CaptureResult(False, None, "stream_error", error=f"Audio capture failed: {exc}", timings_mono=timings)
 

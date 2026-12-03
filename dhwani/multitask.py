@@ -45,11 +45,13 @@ NON_IDEMPOTENT_INTENTS = {"CALL_CONTACT", "SEND_WHATSAPP", "CLOSE_APP", "ARTEMIS
 _CLAUSE_VERB_HINTS = (
     r"open|launch|start|close|kill|exit|go|back|home|take|capture|grab|check|show|get|"
     r"turn|switch|increase|raise|decrease|lower|reduce|set|mute|play|pause|scroll|"
-    r"send|call|dial|message|whatsapp|search|find|select|tap|click|type|write|enable|disable"
+    r"send|call|dial|message|whatsapp|search|find|select|tap|click|type|write|enable|disable|"
+    r"చూడు|చూపించు|పెట్టు|వెతుకు|పంపు|తెరువు"
 )
 
 _SPLIT_PATTERNS = re.compile(
-    rf"\s*(?:;|,\s*and\s+|,\s*then\s+|,\s*|\band\s+then\b|\bafter\s+that\b|\bthen\b|"
+    rf"\s*(?:;|,\s*(?:and|then)\s+|,\s*(?=(?:{_CLAUSE_VERB_HINTS})\b)|\band\s+then\b|\bafter\s+that\b|\bthen\b|"
+    rf"\bchesi\b|\btarvatha\b|చేసి|తరువాత|"
     rf"\band(?=\s+(?:{_CLAUSE_VERB_HINTS})\b))\s*",
     re.IGNORECASE,
 )
@@ -221,6 +223,8 @@ def build_multitask_plan(
     original_text: str,
     normalized_text: str,
     parent_intent: CommandIntent,
+    app_resolver=None,
+    device_serial: str | None = None,
 ) -> TaskPlan:
     """Decompose a complex/multi-step command into a dependency-aware hybrid execution plan."""
     clauses = split_multitask_clauses(normalized_text)
@@ -270,7 +274,14 @@ def build_multitask_plan(
     det_lang = detect_language(normalized_text)
     for clause in clauses:
         sub_norm = normalize_command(clause)
-        sub_intent = extract_intent(f"{task_id}-sub", det_lang, sub_norm, contacts_lookup=None)
+        sub_intent = extract_intent(
+            f"{task_id}-sub",
+            det_lang,
+            sub_norm,
+            contacts_lookup=None,
+            app_resolver=app_resolver,
+            device_serial=device_serial,
+        )
 
         # Preserve full Artemis handling if clause has pronouns referencing prior screen ("him", "first", "send it")
         has_context_ref = bool(re.search(r"\b(it|that|this|first|second|them|him|her)\b", clause.lower()))
@@ -327,17 +338,45 @@ def build_multitask_plan(
 
 
 class HybridTaskExecutor:
-    """Executes a TaskPlan deterministically via ADBService where safe and Artemis for UI steps."""
+    """Executes a TaskPlan deterministically via ADBService / GenericUIEngine / AutonomousUIExecutor / Artemis."""
 
     def __init__(
         self,
         fast_step_executor: Callable[[CommandIntent, str], dict],
         artemis_runner: Any,
         adb_service: Any,
+        ui_engine: Any = None,
+        autonomous_executor: Any = None,
     ):
         self.fast_step_executor = fast_step_executor
         self.artemis = artemis_runner
         self.adb = adb_service
+        self.ui = ui_engine
+        self.autonomous = autonomous_executor
+
+    def _try_generic_ui_step(self, clause: str, serial: str) -> dict[str, Any] | None:
+        """Attempt app-agnostic UI observation & interaction before invoking Artemis."""
+        if self.ui is None or not clause:
+            return None
+        low = clause.strip().lower()
+        tap_m = re.match(r"^(?:tap|click|press|select|open)\s+(?:on\s+)?(?P<target>.+)$", low)
+        long_m = re.match(r"^long\s*press\s+(?:on\s+)?(?P<target>.+)$", low)
+        type_m = re.match(r"^(?:type|enter|input)\s+(?P<val>.+?)\s+(?:in|into|on)\s+(?P<field>.+)$", low)
+        scroll_m = re.match(r"^(?:scroll|swipe)\s+(?P<dir>up|down|left|right)$", low)
+
+        if not (tap_m or long_m or type_m or scroll_m):
+            return None
+        if scroll_m:
+            return self.ui.scroll(serial, direction=scroll_m.group("dir"))
+        if long_m:
+            return self.ui.long_press_element(serial, query=long_m.group("target").strip())
+        if type_m:
+            return self.ui.enter_text(serial, text_value=type_m.group("val").strip(), field_query=type_m.group("field").strip())
+        # Tap generic control (only succeed deterministically if hierarchy found unambiguous target)
+        target_q = tap_m.group("target").strip()
+        if any(pron in target_q for pron in ("first", "second", "third", "it", "this", "that")):
+            return None
+        return self.ui.tap_element(serial, query=target_q)
 
     def execute_plan(
         self,
@@ -349,20 +388,24 @@ class HybridTaskExecutor:
         on_plan_update: Callable[[dict[str, Any]], None] | None = None,
         on_log: Callable[[str], None] | None = None,
         on_artemis_progress: Callable[[dict[str, Any]], None] | None = None,
+        confirmed: bool = False,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        lang: str = "te-IN",
     ) -> dict[str, Any]:
         """Run planned steps in topological/dependency order with verification and partial safety."""
         plan.state = "EXECUTING"
         if on_plan_update:
             on_plan_update(plan.to_dict())
 
-        # Note: if an initial FAST_PATH_ADB OPEN_APP step finds an empty/unlisted package before
-        # an ARTEMIS_UI step (e.g. an app drawer app or mock ADB runner), defer cleanly to Artemis.
         idx = 0
         total_steps = len(plan.steps)
         aborted_by_user = False
         timed_out = False
+        waiting_user_pause = False
+        waiting_user_msg = ""
         pending_fallback: dict[str, Any] | None = None
         artemis_metrics: dict[str, Any] = {}
+        autonomous_trace: dict[str, Any] | None = None
         artemis_excerpt = ""
         deferred_clauses: list[str] = []
 
@@ -496,8 +539,6 @@ class HybridTaskExecutor:
                     rem.status = "SKIPPED"
                 break
 
-            # ARTEMIS_UI step
-            timings_mono.setdefault("artemis_init_started", step.started_at)
             # Build contextual goal from deferred clauses or prior completed steps
             if deferred_clauses:
                 effective_goal = ", ".join(deferred_clauses + [step.raw_clause])
@@ -513,6 +554,92 @@ class HybridTaskExecutor:
                     )
                 else:
                     effective_goal = step.raw_clause
+
+            # ARTEMIS_UI step: first try single-step GenericUIEngine if explicit low-level control
+            if len(plan.steps) > 1 or re.match(r"^(?:tap|click|long\s*press|type|enter|scroll|swipe)\b", step.raw_clause.lower()):
+                ui_try = self._try_generic_ui_step(step.raw_clause, serial)
+                if ui_try is not None:
+                    if ui_try.get("blocked_by_security") or ui_try.get("ambiguous"):
+                        step.completed_at = time.monotonic()
+                        step.duration_ms = (step.completed_at - step.started_at) * 1000.0
+                        step.status = "FAILED" if ui_try.get("blocked_by_security") else "WAITING_FOR_USER"
+                        step.result = ui_try.get("message", "")
+                        step.verification_evidence = step.result
+                        for rem in plan.steps[idx + 1 :]:
+                            rem.status = "SKIPPED"
+                        break
+                    if ui_try.get("ok"):
+                        step.completed_at = time.monotonic()
+                        step.duration_ms = (step.completed_at - step.started_at) * 1000.0
+                        step.status = "COMPLETED"
+                        step.route = "GENERIC_UI_ENGINE"
+                        step.result = ui_try.get("message", "UI action completed.")
+                        step.verification_evidence = step.result
+                        idx += 1
+                        if on_plan_update:
+                            on_plan_update(plan.to_dict())
+                        continue
+
+            # Closed-Loop Universal Autonomous UI Engine BEFORE cold Artemis subprocess
+            if self.autonomous is not None:
+                auto_trace = self.autonomous.run_goal(
+                    request_id=f"{plan.task_id}-s{step.step_id}",
+                    serial=serial,
+                    goal_text=effective_goal,
+                    normalized_text=step.raw_clause or effective_goal,
+                    confirmed=confirmed,
+                    lang=lang,
+                    is_cancelled=is_cancelled,
+                    on_event=on_event,
+                )
+                autonomous_trace = auto_trace.to_dict()
+                if auto_trace.status == "waiting_for_confirmation":
+                    step.status = "WAITING_FOR_USER"
+                    step.result = auto_trace.message
+                    plan.state = "WAITING_FOR_USER"
+                    plan.waiting_for_confirmation = True
+                    plan.confirmation_question = auto_trace.message
+                    if on_plan_update:
+                        on_plan_update(plan.to_dict())
+                    return {
+                        "status": "waiting_for_confirmation",
+                        "message": auto_trace.message,
+                        "pending_fallback": auto_trace.pending_confirmation,
+                        "plan": plan,
+                        "artemis_metrics": artemis_metrics,
+                        "autonomous_trace": autonomous_trace,
+                    }
+                if auto_trace.status == "waiting_for_user":
+                    waiting_user_pause = True
+                    waiting_user_msg = auto_trace.message
+                    step.status = "WAITING_FOR_USER"
+                    step.result = auto_trace.message
+                    step.verification_evidence = auto_trace.message
+                    for rem in plan.steps[idx + 1 :]:
+                        rem.status = "SKIPPED"
+                    break
+                if auto_trace.status == "completed":
+                    step.completed_at = time.monotonic()
+                    step.duration_ms = (step.completed_at - step.started_at) * 1000.0
+                    step.status = "COMPLETED"
+                    step.route = "AUTONOMOUS_UI_ENGINE"
+                    step.result = auto_trace.message
+                    step.verification_evidence = f"Verified in {auto_trace.metrics.get('loop_steps', 1)} closed-loop UI cycle(s)"
+                    idx += 1
+                    if on_plan_update:
+                        on_plan_update(plan.to_dict())
+                    continue
+                if auto_trace.status == "partial" and not auto_trace.requires_artemis:
+                    step.completed_at = time.monotonic()
+                    step.duration_ms = (step.completed_at - step.started_at) * 1000.0
+                    step.status = "FAILED"
+                    step.result = auto_trace.message
+                    step.verification_evidence = f"Partial progress ({len(auto_trace.completed_outcomes)} substeps) before failure"
+                    for rem in plan.steps[idx + 1 :]:
+                        rem.status = "SKIPPED"
+                    break
+
+            timings_mono.setdefault("artemis_init_started", step.started_at)
 
             def _progress_cb(evt: dict):
                 detail = evt.get("detail", "")
@@ -623,6 +750,10 @@ class HybridTaskExecutor:
                 if done_steps
                 else "Artemis task was cancelled by user."
             )
+        elif waiting_user_pause:
+            plan.state = "WAITING_FOR_USER"
+            status_str = "waiting_for_user"
+            msg = waiting_user_msg or "User action or security verification required to proceed."
         elif not fail_steps and len(done_steps) > 0:
             plan.state = "COMPLETED"
             status_str = "completed"
@@ -670,4 +801,5 @@ class HybridTaskExecutor:
             "plan": plan,
             "artemis_metrics": artemis_metrics,
             "artemis_excerpt": artemis_excerpt,
+            "autonomous_trace": autonomous_trace,
         }

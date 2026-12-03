@@ -10,7 +10,9 @@ from typing import Callable
 
 
 class VoiceState(str, Enum):
+    DISABLED = "DISABLED"
     IDLE = "IDLE"
+    WAKE_WORD_STANDBY = "WAKE_WORD_STANDBY"
     WAKE_WORD_DETECTED = "WAKE_WORD_DETECTED"
     LISTENING = "LISTENING"
     SPEECH_DETECTED = "SPEECH_DETECTED"
@@ -23,6 +25,7 @@ class VoiceState(str, Enum):
     EXECUTING = "EXECUTING"
     VERIFYING = "VERIFYING"
     SPEAKING = "SPEAKING"
+    RECOVERING = "RECOVERING"
     COMPLETED = "COMPLETED"
     PARTIAL = "PARTIAL"
     NOT_UNDERSTOOD = "NOT_UNDERSTOOD"
@@ -66,9 +69,11 @@ _ALL_EXCEPTIONAL = {
 }
 
 VALID_TRANSITIONS: dict[VoiceState, set[VoiceState]] = {
-    VoiceState.IDLE: {VoiceState.LISTENING, VoiceState.WAKE_WORD_DETECTED, VoiceState.PROCESSING, VoiceState.UNDERSTANDING, VoiceState.CANCELLED},
-    VoiceState.WAKE_WORD_DETECTED: {VoiceState.LISTENING, VoiceState.UNDERSTANDING, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.IDLE},
-    VoiceState.LISTENING: {VoiceState.SPEECH_DETECTED, VoiceState.RECORDING, VoiceState.ENDPOINT_DETECTED, VoiceState.TIMED_OUT, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.IDLE},
+    VoiceState.DISABLED: {VoiceState.IDLE, VoiceState.WAKE_WORD_STANDBY, VoiceState.LISTENING},
+    VoiceState.IDLE: {VoiceState.DISABLED, VoiceState.WAKE_WORD_STANDBY, VoiceState.LISTENING, VoiceState.WAKE_WORD_DETECTED, VoiceState.PROCESSING, VoiceState.UNDERSTANDING, VoiceState.CANCELLED},
+    VoiceState.WAKE_WORD_STANDBY: {VoiceState.DISABLED, VoiceState.IDLE, VoiceState.WAKE_WORD_DETECTED, VoiceState.LISTENING, VoiceState.SPEAKING, VoiceState.RECOVERING, VoiceState.CANCELLED, VoiceState.ERROR},
+    VoiceState.WAKE_WORD_DETECTED: {VoiceState.LISTENING, VoiceState.RECORDING, VoiceState.ENDPOINT_DETECTED, VoiceState.SPEAKING, VoiceState.TRANSCRIBING, VoiceState.UNDERSTANDING, VoiceState.WAKE_WORD_STANDBY, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.IDLE},
+    VoiceState.LISTENING: {VoiceState.SPEECH_DETECTED, VoiceState.RECORDING, VoiceState.ENDPOINT_DETECTED, VoiceState.TIMED_OUT, VoiceState.WAKE_WORD_STANDBY, VoiceState.RECOVERING, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.IDLE},
     VoiceState.SPEECH_DETECTED: {VoiceState.RECORDING, VoiceState.ENDPOINT_DETECTED, VoiceState.CANCELLED, VoiceState.TIMED_OUT, VoiceState.FAILED, VoiceState.ERROR},
     VoiceState.RECORDING: {VoiceState.ENDPOINT_DETECTED, VoiceState.TIMED_OUT, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.NOT_UNDERSTOOD},
     VoiceState.ENDPOINT_DETECTED: {VoiceState.PROCESSING, VoiceState.TRANSCRIBING, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.NOT_UNDERSTOOD},
@@ -78,10 +83,11 @@ VALID_TRANSITIONS: dict[VoiceState, set[VoiceState]] = {
     VoiceState.CONFIRMATION_REQUIRED: {VoiceState.EXECUTING, VoiceState.SPEAKING, VoiceState.REJECTED, VoiceState.CANCELLED, VoiceState.TIMED_OUT, VoiceState.FAILED, VoiceState.ERROR},
     VoiceState.EXECUTING: {VoiceState.VERIFYING, VoiceState.SPEAKING, VoiceState.COMPLETED, VoiceState.PARTIAL, VoiceState.DEVICE_UNAVAILABLE, VoiceState.TIMED_OUT, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR},
     VoiceState.VERIFYING: {VoiceState.SPEAKING, VoiceState.COMPLETED, VoiceState.PARTIAL, VoiceState.FAILED, VoiceState.ERROR, VoiceState.TIMED_OUT, VoiceState.CANCELLED, VoiceState.DEVICE_UNAVAILABLE},
-    VoiceState.SPEAKING: {VoiceState.COMPLETED, VoiceState.PARTIAL, VoiceState.NOT_UNDERSTOOD, VoiceState.UNSUPPORTED, VoiceState.REJECTED, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.TIMED_OUT, VoiceState.DEVICE_UNAVAILABLE, VoiceState.STT_FAILED, VoiceState.TTS_FAILED, VoiceState.CONFIRMATION_REQUIRED, VoiceState.IDLE},
+    VoiceState.SPEAKING: {VoiceState.COMPLETED, VoiceState.PARTIAL, VoiceState.WAKE_WORD_STANDBY, VoiceState.LISTENING, VoiceState.RECOVERING, VoiceState.NOT_UNDERSTOOD, VoiceState.UNSUPPORTED, VoiceState.REJECTED, VoiceState.CANCELLED, VoiceState.FAILED, VoiceState.ERROR, VoiceState.TIMED_OUT, VoiceState.DEVICE_UNAVAILABLE, VoiceState.STT_FAILED, VoiceState.TTS_FAILED, VoiceState.CONFIRMATION_REQUIRED, VoiceState.IDLE, VoiceState.DISABLED},
+    VoiceState.RECOVERING: {VoiceState.WAKE_WORD_STANDBY, VoiceState.IDLE, VoiceState.DISABLED, VoiceState.ERROR, VoiceState.CANCELLED},
 }
 for _term in TERMINAL_STATES:
-    VALID_TRANSITIONS[_term] = {VoiceState.IDLE, VoiceState.LISTENING, VoiceState.SPEAKING, VoiceState.TTS_FAILED}
+    VALID_TRANSITIONS[_term] = {VoiceState.IDLE, VoiceState.DISABLED, VoiceState.WAKE_WORD_STANDBY, VoiceState.LISTENING, VoiceState.SPEAKING, VoiceState.TTS_FAILED}
 
 
 class InvalidStateTransition(RuntimeError):
@@ -128,7 +134,7 @@ class VoiceStateMachine:
 
     def begin_request(self, request_id: str, initial_state: VoiceState = VoiceState.LISTENING, detail: str = "") -> StateTransitionRecord:
         with self._lock:
-            if self._state in TERMINAL_STATES:
+            if self._state in TERMINAL_STATES or self._state in {VoiceState.DISABLED, VoiceState.WAKE_WORD_STANDBY}:
                 self._state = VoiceState.IDLE
             if self._state != VoiceState.IDLE:
                 raise InvalidStateTransition(f"Cannot start request '{request_id}' while in state {self._state.value}.")

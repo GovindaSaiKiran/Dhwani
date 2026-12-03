@@ -45,6 +45,28 @@ SUPPORTED_INTENTS = {
     "MEDIA_PLAY_PAUSE",
     "SCROLL_UP",
     "SCROLL_DOWN",
+    "SEARCH_MAPS_NEARBY",
+    "SEARCH_MAPS_PLACE",
+    "START_MAPS_NAVIGATION",
+    "SELECT_MAPS_CANDIDATE",
+    "MAPS_CHANGE_MODE",
+    "MAPS_NAVIGATION_CONTROL",
+    "LOOKUP_CONTACT",
+    "ADD_CONTACT",
+    "CALL_HISTORY_REDIAL",
+    "CALL_ANSWER_REJECT",
+    "READ_WHATSAPP_MESSAGES",
+    "SHARE_FILE_WHATSAPP",
+    "YOUTUBE_CONTROL",
+    "FIND_AND_OPEN_FILE",
+    "TRAVEL_ASSISTANCE",
+    "CHECK_APP_INSTALLED",
+    "CONTROL_BLUETOOTH",
+    "OPEN_WIFI_SETTINGS",
+    "SET_BRIGHTNESS",
+    "SET_ALARM",
+    "CAMERA_CAPTURE",
+    "REPEAT_LAST_RESPONSE",
     "COMPLEX_TASK",
     "CLARIFY",
     "UNSUPPORTED",
@@ -91,8 +113,16 @@ class CommandIntent:
         # Validate per-intent required entities
         if self.intent in {"OPEN_APP", "CLOSE_APP"}:
             app_key = self.entities.get("app_key")
-            if not app_key or app_key not in APP_REGISTRY:
-                raise IntentValidationError(f"{self.intent} requires a valid registered app_key.")
+            has_dynamic = bool(
+                self.entities.get("dynamic_lookup")
+                and (
+                    self.entities.get("package_name")
+                    or self.entities.get("app_name")
+                    or self.entities.get("raw_app")
+                )
+            )
+            if not has_dynamic and (not app_key or app_key not in APP_REGISTRY):
+                raise IntentValidationError(f"{self.intent} requires a valid app_name, package_name, or app_key.")
         elif self.intent == "SET_VOLUME":
             lvl = self.entities.get("level")
             if not isinstance(lvl, int) or not (0 <= lvl <= 15):
@@ -197,6 +227,9 @@ def extract_intent(
     detection: LanguageDetectionResult,
     norm: NormalizationResult,
     contacts_lookup=None,
+    app_resolver=None,
+    device_serial: str | None = None,
+    inventory_catalog: list[dict] | None = None,
 ) -> CommandIntent:
     """Extract and validate a language-independent CommandIntent."""
     raw_text = norm.original_text
@@ -255,12 +288,12 @@ def extract_intent(
         "karo", "pannu", "cheyyi", "madu", "settings", "app", "status", "check",
     }
     wa_direct = re.match(
-        r"^(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(?P<target>[a-zA-Z0-9\s\+]+?)\s+(?:saying|message|with\s+text)\s+(?P<msg>.+)$",
+        r"^(?:send\s+)?whatsapp\s+(?:message\s+)?(?:to\s+)?(?P<target>[a-zA-Z\u0900-\u0D7F0-9_\s\+]+?)\s+(?:saying|message|with\s+text)\s+(?P<msg>.+)$",
         clean,
         re.IGNORECASE,
     )
     if not wa_direct:
-        shorthand_m = re.match(r"^whatsapp\s+(?P<target>[a-zA-Z0-9\+]+)\s+(?P<msg>.+)$", clean, re.IGNORECASE)
+        shorthand_m = re.match(r"^whatsapp\s+(?P<target>[a-zA-Z\u0900-\u0D7F0-9_\+]+)\s+(?P<msg>.+)$", clean, re.IGNORECASE)
         if shorthand_m and shorthand_m.group("target").strip().lower() not in _NON_CONTACT_VERBS:
             wa_direct = shorthand_m
 
@@ -403,53 +436,251 @@ def extract_intent(
     if type_m:
         return _build("TYPE_TEXT", entities={"text": type_m.group("txt").strip()}, confidence=0.93)
 
-    # 6. Open App / Close App (single-step only!)
+    # Helper: resolve cached dynamic app inventory without blocking on ADB
+    inv_cat = inventory_catalog
+    if inv_cat is None and app_resolver is not None and device_serial:
+        try:
+            inv_obj = getattr(getattr(app_resolver, "inventory", None), "_inventories", {}).get(device_serial)
+            if inv_obj is not None:
+                inv_cat = [
+                    {"display_name": r.display_name, "package_name": r.package_name, "aliases": r.aliases}
+                    for r in inv_obj.packages.values()
+                    if r.launchable and r.enabled
+                ]
+        except Exception:
+            inv_cat = None
+
+    # 5a. Holistic Semantic Request Understanding BEFORE Maps/Daily keyword rules!
+    from dhwani.semantic_understanding import understand_request
+    sem = understand_request(
+        raw_text,
+        normalized_text=clean,
+        inventory_catalog=inv_cat,
+        resp_lang=detection.primary_language,
+    )
+    if sem.requires_clarification and sem.suggested_intent in {None, "CLARIFY"}:
+        return _build(
+            "CLARIFY",
+            entities={"request_understanding": sem.to_dict()},
+            confidence=sem.confidence,
+            route="CLARIFY",
+            clarification_prompt=sem.clarification_question or "Please clarify your request.",
+        )
+
+    if sem.suggested_intent == "TRAVEL_ASSISTANCE" and sem.confidence >= 0.85:
+        orig_ent = (sem.entities.get("origin") or {}).get("spoken_name") if isinstance(sem.entities.get("origin"), dict) else sem.entities.get("origin")
+        dest_ent = (sem.entities.get("destination") or {}).get("spoken_name") if isinstance(sem.entities.get("destination"), dict) else sem.entities.get("destination")
+        return _build(
+            "TRAVEL_ASSISTANCE",
+            entities={
+                "travel_kind": "bus" if sem.domain == "bus" else "train",
+                "user_goal": sem.user_goal,
+                "target_application": sem.target_application,
+                "target_package": sem.target_package,
+                "origin": orig_ent or "",
+                "destination": dest_ent or "",
+                "pnr": sem.entities.get("pnr") or "",
+                "train_number": sem.entities.get("train_number") or "",
+                "sub_tasks": sem.sub_tasks,
+                "missing_information": sem.missing_information,
+                "clarification_question": sem.clarification_question,
+                "request_understanding": sem.to_dict(),
+            },
+            confidence=sem.confidence,
+            route="FAST_PATH",
+        )
+
+    if sem.suggested_intent == "YOUTUBE_CONTROL" and sem.confidence >= 0.85:
+        return _build(
+            "YOUTUBE_CONTROL",
+            entities={
+                "action": "play_search",
+                "query": sem.entities.get("query", ""),
+                "autoplay": bool(sem.entities.get("autoplay", True)),
+                "sub_tasks": sem.sub_tasks,
+                "request_understanding": sem.to_dict(),
+            },
+            confidence=sem.confidence,
+            route="FAST_PATH",
+        )
+
+    if sem.suggested_intent in {"FIND_AND_OPEN_FILE", "SHARE_FILE_WHATSAPP"} and sem.confidence >= 0.85:
+        ent_f = dict(sem.entities)
+        ent_f["request_understanding"] = sem.to_dict()
+        return _build(
+            sem.suggested_intent,
+            entities=ent_f,
+            confidence=sem.confidence,
+            route="FAST_PATH",
+            requires_confirmation=sem.requires_confirmation,
+            confirmation_prompt=sem.confirmation_prompt,
+        )
+
+    if sem.suggested_intent == "SEARCH_MAPS_NEARBY" and sem.confidence >= 0.85:
+        dest_m = str(sem.entities.get("destination_query") or "railway station")
+        return _build(
+            "SEARCH_MAPS_NEARBY",
+            entities={
+                "request_kind": "nearby_category",
+                "destination_query": dest_m,
+                "search_query": f"{dest_m} near me",
+                "category": dest_m,
+                "nearby": True,
+                "travel_mode": "driving",
+                "target": dest_m,
+                "request_understanding": sem.to_dict(),
+            },
+            confidence=sem.confidence,
+            route="FAST_PATH",
+        )
+
+    if sem.suggested_intent == "OPEN_APP" and sem.target_application and sem.confidence >= 0.85:
+        app_nm = sem.target_application
+        app_pkg = sem.target_package
+        ent_app = {
+            "app_key": app_nm.lower(),
+            "app_name": app_nm,
+            "raw_app": app_nm,
+            "dynamic_lookup": True,
+            "request_understanding": sem.to_dict(),
+        }
+        if app_pkg:
+            ent_app["package_name"] = app_pkg
+        elif app_resolver is not None and device_serial:
+            dyn_app = app_resolver.resolve(app_nm, device_serial, require_launchable=True)
+            if dyn_app.status == "resolved":
+                ent_app["app_name"] = dyn_app.display_name or app_nm
+                ent_app["package_name"] = dyn_app.package_name
+                ent_app["launcher_activity"] = dyn_app.launcher_activity
+        return _build("OPEN_APP", entities=ent_app, confidence=sem.confidence, route="FAST_PATH")
+
+    # 5b. API-Free Google Maps Location, Nearby Search & Navigation Intents
+    from dhwani.maps_navigation import parse_location_request
+    loc_req = parse_location_request(raw_text, normalized_text=clean, inventory_catalog=inv_cat)
+    if loc_req.matched:
+        maps_entities = {
+            "request_kind": loc_req.request_kind,
+            "destination_query": loc_req.destination_query,
+            "search_query": loc_req.search_query,
+            "category": loc_req.category,
+            "category_te": loc_req.category_te,
+            "nearby": loc_req.nearby,
+            "travel_mode": loc_req.travel_mode,
+            "travel_mode_explicit": loc_req.travel_mode_explicit,
+            "open_now_filter": loc_req.open_now_filter,
+            "candidate_index": loc_req.candidate_index,
+            "control_action": loc_req.control_action,
+            "target": loc_req.destination_query or loc_req.search_query,
+        }
+        return _build(loc_req.intent_name, entities=maps_entities, confidence=loc_req.confidence, route="FAST_PATH")
+
+    # 5c. Daily-Life Real-World Essentials Intents (Modules A-I)
+    from dhwani.daily_workflows import parse_daily_life_intent
+    dl = parse_daily_life_intent(raw_text, clean)
+    if dl is not None:
+        ent_dl = dict(dl.get("entities") or {})
+        if dl["intent"] == "CALL_CONTACT" and contacts_lookup and ent_dl.get("target"):
+            resolved = contacts_lookup(ent_dl["target"])
+            if resolved:
+                ent_dl["contact_name"] = resolved["name"]
+                ent_dl["phone"] = resolved.get("phone", "")
+        if dl["intent"] == "SEND_WHATSAPP" and contacts_lookup and ent_dl.get("target"):
+            resolved = contacts_lookup(ent_dl["target"])
+            if resolved:
+                ent_dl["contact_name"] = resolved["name"]
+                ent_dl["phone"] = resolved.get("phone", "")
+        return _build(
+            dl["intent"],
+            entities=ent_dl,
+            confidence=float(dl.get("confidence", 0.9)),
+            route="FAST_PATH",
+            requires_confirmation=bool(dl.get("requires_confirmation", False)),
+            confirmation_prompt=dl.get("confirmation_prompt"),
+        )
+
+    # 6. Open App / Close App (single-step only, dynamic device-inventory-first!)
     if not _is_multi_step_command(clean):
+        def _try_resolve_app(query_str: str, require_launchable: bool = True):
+            app_key, app_name, score = resolve_app_from_registry(query_str)
+            if app_resolver is not None and device_serial:
+                dyn = app_resolver.resolve(query_str, device_serial, require_launchable=require_launchable)
+                total_inv = int((dyn.diagnostics or {}).get("total_packages", 0))
+                if dyn.status == "resolved":
+                    ent = {
+                        "app_key": app_key or dyn.display_name or dyn.package_name,
+                        "app_name": dyn.display_name or query_str,
+                        "package_name": dyn.package_name,
+                        "launcher_activity": dyn.launcher_activity,
+                        "raw_app": query_str,
+                        "dynamic_lookup": True,
+                        "match_type": dyn.match_type,
+                    }
+                    return "ok", ent, dyn.confidence, None
+                if dyn.status == "ambiguous":
+                    ent = {
+                        "app_key": app_key or query_str,
+                        "app_name": query_str,
+                        "raw_app": query_str,
+                        "dynamic_lookup": True,
+                        "candidates": dyn.candidates,
+                    }
+                    return "ambiguous", ent, dyn.confidence, dyn.message
+                if dyn.status in {"disabled", "not_launchable", "unavailable_to_user"}:
+                    return "blocked", {"requested_app": query_str, "resolution": dyn.to_dict()}, dyn.confidence, dyn.message
+                if total_inv > 0 and dyn.status == "not_found":
+                    # Device inventory succeeded and app is genuinely absent (except OS intents like camera/clock)
+                    if app_key and "intent" in APP_REGISTRY.get(app_key, {}):
+                        return "ok", {"app_key": app_key, "app_name": app_name}, 0.95, None
+                    return "not_found", {"requested_app": query_str, "resolution": dyn.to_dict()}, 0.25, dyn.message
+            if app_key:
+                return "ok", {"app_key": app_key, "app_name": app_name}, round(0.95 * score, 3), None
+            # Direct Android package ID without resolver
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$", query_str.strip()):
+                pkg_id = query_str.strip()
+                return "ok", {"app_name": pkg_id, "package_name": pkg_id, "raw_app": pkg_id, "dynamic_lookup": True}, 0.90, None
+            return "not_found", {"requested_app": query_str}, 0.35, None
+
         open_m = re.match(r"^(?:open|launch|start|run|turn\s+on)\s+(?P<app>.+)$", clean, re.IGNORECASE)
         if open_m:
             raw_app = open_m.group("app").strip()
-            app_key, app_name, score = resolve_app_from_registry(raw_app)
-            if app_key == "settings":
-                return _build("OPEN_SETTINGS", entities={"app_key": "settings", "app_name": "Settings"}, confidence=0.97)
-            if app_key:
-                return _build(
-                    "OPEN_APP",
-                    entities={"app_key": app_key, "app_name": app_name},
-                    confidence=round(0.95 * score, 3),
-                )
-            # Unknown app in "open X" -> don't guess wrong app; clarify!
+            status, ent, conf, reason = _try_resolve_app(raw_app, require_launchable=True)
+            if status in {"ok", "ambiguous"}:
+                if ent.get("app_key") == "settings" and not ent.get("dynamic_lookup"):
+                    return _build("OPEN_SETTINGS", entities={"app_key": "settings", "app_name": "Settings"}, confidence=0.97)
+                return _build("OPEN_APP", entities=ent, confidence=conf)
             return _build(
                 "CLARIFY",
-                entities={"requested_app": raw_app},
-                confidence=0.35,
+                entities=ent,
+                confidence=conf,
                 route="CLARIFY",
-                clarification_prompt=f"Application '{raw_app}' was not recognized in the app registry. Please specify a supported app name or describe a full task.",
+                clarification_prompt=reason or f"Application '{raw_app}' could not be located on the connected device inventory.",
             )
 
         close_m = re.match(r"^(?:close|force\s+stop|exit|turn\s+off)\s+(?P<app>.+)$", clean, re.IGNORECASE)
         if close_m:
             raw_app = close_m.group("app").strip()
-            app_key, app_name, score = resolve_app_from_registry(raw_app)
-            if app_key and APP_REGISTRY[app_key].get("package"):
+            status, ent, conf, reason = _try_resolve_app(raw_app, require_launchable=False)
+            if status == "ok":
+                disp = ent.get("app_name") or raw_app
                 return _build(
                     "CLOSE_APP",
-                    entities={"app_key": app_key, "app_name": app_name},
-                    confidence=round(0.92 * score, 3),
+                    entities=ent,
+                    confidence=conf,
                     requires_confirmation=("CLOSE_APP" in SENSITIVE_INTENTS),
-                    confirmation_prompt=f"Confirm closing {app_name}?",
+                    confirmation_prompt=f"Confirm closing {disp}?",
                 )
             return _build(
                 "CLARIFY",
-                entities={"requested_app": raw_app},
-                confidence=0.35,
+                entities=ent,
+                confidence=conf,
                 route="CLARIFY",
-                clarification_prompt=f"Cannot safely close '{raw_app}' (not a registered package).",
+                clarification_prompt=reason or f"Cannot safely close '{raw_app}' (not found in device inventory).",
             )
 
-        # Bare app name (e.g., "whatsapp")
-        app_key, app_name, score = resolve_app_from_registry(clean)
-        if app_key and score == 1.0:
-            return _build("OPEN_APP", entities={"app_key": app_key, "app_name": app_name}, confidence=0.92)
+        # Bare app name (e.g., "whatsapp", "canva", "notion")
+        status, ent, conf, _ = _try_resolve_app(clean, require_launchable=True)
+        if status in {"ok", "ambiguous"} and conf >= 0.90:
+            return _build("OPEN_APP", entities=ent, confidence=conf)
 
     # 7. Ambiguous / short / untranslated input check before routing to Artemis
     if _looks_gibberish_or_unrecognized(clean):
@@ -463,14 +694,19 @@ def extract_intent(
 
     # 8. Prevent unactionable / ambiguous multi-word phrases from unnecessarily spawning Artemis
     _ACTIONABLE_UI_TOKENS = {
-        "open", "close", "launch", "select", "click", "tap", "scroll", "swipe", "send",
-        "search", "find", "play", "book", "order", "download", "install", "check", "enable",
-        "disable", "toggle", "change", "set", "type", "write", "copy", "share", "delete",
-        "and", "then", "gallery", "photo", "chrome", "youtube", "whatsapp", "settings",
+        "open", "close", "launch", "select", "click", "tap", "press", "long", "clear",
+        "scroll", "swipe", "send", "search", "find", "play", "book", "order", "download",
+        "install", "check", "enable", "disable", "toggle", "change", "set", "type",
+        "write", "enter", "copy", "share", "delete", "remove", "read", "describe",
+        "summarize", "list", "show", "options", "screen", "buttons", "menu", "next",
+        "previous", "back", "allow", "accept", "dismiss", "cancel", "update", "refresh",
+        "edit", "sort", "filter", "add", "and", "then", "gallery", "photo", "chrome",
+        "youtube", "whatsapp", "settings", "notifications",
     }
     lower_tokens = set(re.findall(r"[a-zA-Z0-9]+", lower))
     word_count = len(clean.split())
-    if (word_count < 3 and not _is_multi_step_command(clean)) or not (lower_tokens & _ACTIONABLE_UI_TOKENS):
+    has_actionable = bool(lower_tokens & _ACTIONABLE_UI_TOKENS)
+    if not has_actionable or (word_count < 2 and not _is_multi_step_command(clean)):
         loc_clarify = format_acknowledgement("not_understood", lang=detection.primary_language)
         return _build(
             "CLARIFY",
