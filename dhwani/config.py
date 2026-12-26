@@ -35,7 +35,7 @@ WAKE_WORD_MODEL_DIR: Path = Path(
 
 def get_wake_word(override: str | None = None) -> str:
     """Return active lowercase wake word (env DHWANI_WAKE_WORD or default 'meow')."""
-    raw = override if (override and override.strip()) else os.getenv("DHWANI_WAKE_WORD", WAKE_WORD)
+    raw = override if (override and override.strip()) else os.getenv("DHWANI_WAKE_WORD", "meow")
     clean = (raw or "meow").strip().lower()
     return clean or "meow"
 

@@ -15,6 +15,7 @@ EXECUTION_METHODS = {
     "ADB_OPEN_APP",
     "ADB_KEYEVENT",
     "UI_TAP",
+    "UI_TAP_SEQUENCE",
     "UI_LONG_PRESS",
     "UI_ENTER_TEXT",
     "UI_TOGGLE",
@@ -70,6 +71,7 @@ You operate ANY installed Android application using ONLY the live observed scree
 Available execution_method values:
 - "ADB_OPEN_APP": launch an installed app (target_control = exact display_name or package_name from inventory_catalog)
 - "UI_TAP": tap a visible clickable control matching target_control from interactive_labels
+- "UI_TAP_SEQUENCE": tap a short sequence of visible buttons/digits in one step (parameters.sequence=["1","0","0","+","2","0","0","="], optional parameters.read_after=true to read the screen right after — ideal for calculators, keypads, or dialers)
 - "UI_LONG_PRESS": long-press an element matching target_control
 - "UI_ENTER_TEXT": focus editable field (target_control) and enter parameters.text (set parameters.submit=true if search/submit)
 - "UI_TOGGLE": toggle a switch/checkbox (target_control, parameters.desired_state=true|false|null)
@@ -77,16 +79,18 @@ Available execution_method values:
 - "UI_READ": read & summarize visible screen information for the user
 - "UI_VISUAL_TAP": ONLY when accessibility_quality is "poor" or "none" and hierarchy lacks the control
 - "ADB_KEYEVENT": send navigation key (parameters.keycode=4 for back, 3 for home, 66 for enter)
-- "COMPLETE": the user's goal has ALREADY been visibly achieved based on foreground_package & visible_text
+- "COMPLETE": the user's goal has ALREADY been visibly achieved based on foreground_package & visible_text (include the exact visible answer/result in parameters.spoken_prompt)
 - "ASK_USER": genuine ambiguity or missing user parameter; ask one short question in spoken_prompt
 - "PAUSE_FOR_SECURITY": login, OTP, PIN, biometric, payment authorization, or CAPTCHA must be done by the user
 - "ARTEMIS_DELEGATE": ONLY if screen requires deep visual reasoning that generic primitives repeatedly failed on
 
 Rules:
-1. Dismiss benign popups/permission prompts ("Allow", "While using the app", "Skip", "Dismiss") before main task if they block the screen.
-2. Mark risk_level="HIGH" for any Pay, Purchase, Checkout, Book, Confirm Order, Send Message/Money, Delete, or Uninstall step.
-3. NEVER invent app packages not present in inventory_catalog.
-4. Keep response strictly JSON:
+1. Follow translated_goal_en strictly. NEVER substitute or perform an unrelated task or tap an unrelated home-feed video, ad, or random contact that does not match the user's target.
+2. Dismiss benign popups/permission prompts ("Allow", "While using the app", "Skip", "Dismiss") before main task if they block the screen.
+3. Mark risk_level="HIGH" for any Pay, Purchase, Checkout, Book, Confirm Order, Send Message/Money, Delete, or Uninstall step.
+4. NEVER invent app packages not present in inventory_catalog.
+5. If a required target button/contact/item cannot be found after searching/scrolling, return ASK_USER or COMPLETE explaining what is visible instead of tapping a wrong item.
+6. Keep response strictly JSON:
 {
   "execution_method": "...",
   "intended_outcome": "short goal for this step",
@@ -152,6 +156,44 @@ class UniversalGoalPlanner:
 
     def __init__(self, llm_client: Any = None):
         self.llm = llm_client
+        self._goal_brief_cache: dict[str, dict[str, str]] = {}
+
+    def _get_goal_brief(self, goal_text: str, normalized_text: str) -> dict[str, str]:
+        """Translate mixed Telugu/Tenglish/Hindi multi-step requests into crisp English intent once per goal."""
+        key = f"{goal_text}||{normalized_text}"
+        if key in self._goal_brief_cache:
+            return self._goal_brief_cache[key]
+        brief: dict[str, str] = {"translated_goal_en": normalized_text or goal_text}
+        if self.llm is None or not self.llm.is_configured():
+            return brief
+        text_probe = f"{goal_text} {normalized_text}"
+        has_indic_or_romanized = any(ord(c) > 127 for c in text_probe) or bool(
+            re.search(
+                r"\b(?:chesi|cheyyi|chey|pettu|pampu|choosi|chudu|vetuku|vethuku|lopu|ane|akkada|ikkada|athaniki|karo|bhejo|kholo)\b",
+                text_probe,
+                re.IGNORECASE,
+            )
+        )
+        if not has_indic_or_romanized:
+            self._goal_brief_cache[key] = brief
+            return brief
+        resp = self.llm.generate_json(
+            system_prompt=(
+                "Translate the user's Telugu/Tenglish/Hindi Android phone command into a precise JSON execution brief. "
+                "Preserve EVERY step, exact app name, exact contact name, exact message text, and exact search query. "
+                "Return ONLY JSON with keys: translated_goal_en, target_app, target_contact_or_item, text_to_enter."
+            ),
+            user_prompt=json.dumps({"raw": goal_text, "normalized": normalized_text}, ensure_ascii=False),
+            max_output_tokens=160,
+            temperature=0.05,
+        )
+        if resp.ok and isinstance(resp.parsed_json, dict):
+            for k in ("translated_goal_en", "target_app", "target_contact_or_item", "text_to_enter"):
+                val = str(resp.parsed_json.get(k) or "").strip()
+                if val:
+                    brief[k] = val
+        self._goal_brief_cache[key] = brief
+        return brief
 
     def plan_next_step(
         self,
@@ -215,6 +257,25 @@ class UniversalGoalPlanner:
                         latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     )
 
+        # 1b. Fast-path batched calculator/keypad sequence (Sanna-inspired multi-tap batching)
+        if "calculator" in (fg_pkg or "").lower() and not any(
+            h.get("execution_method") == "UI_TAP_SEQUENCE" and h.get("ok") for h in history
+        ):
+            calc_seq = self._extract_calculator_sequence(goal_text, normalized_text)
+            if calc_seq:
+                return GoalActionStep(
+                    action_id=action_id,
+                    intended_outcome=f"Calculate {''.join(calc_seq)} in Calculator",
+                    required_application=fg_pkg,
+                    target_control=calc_seq[0],
+                    execution_method="UI_TAP_SEQUENCE",
+                    parameters={"sequence": calc_seq, "read_after": True},
+                    verification_condition="ui_changed",
+                    risk_level="LOW",
+                    reason="Batch calculator keypad taps and read result aloud.",
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+
         # 2. LLM adaptive planning when configured
         if self.llm is not None and self.llm.is_configured():
             step = self._plan_with_llm(
@@ -255,7 +316,12 @@ class UniversalGoalPlanner:
     ) -> GoalActionStep | None:
         u = getattr(ui_snapshot, "understanding", None)
         fg_pkg = getattr(ui_snapshot, "foreground_package", None)
+        goal_brief = self._get_goal_brief(goal_text, normalized_text)
         payload = {
+            "translated_goal_en": goal_brief.get("translated_goal_en", normalized_text or goal_text),
+            "target_app": goal_brief.get("target_app", ""),
+            "target_contact_or_item": goal_brief.get("target_contact_or_item", ""),
+            "text_to_enter": goal_brief.get("text_to_enter", ""),
             "user_goal_raw": goal_text,
             "user_goal_normalized": normalized_text,
             "dialogue_context": dialogue_context or {},
@@ -517,3 +583,43 @@ class UniversalGoalPlanner:
                 else "Could you clarify which option or action you'd like me to take on this screen?"
             )},
         )
+
+    @staticmethod
+    def _extract_calculator_sequence(goal_text: str, normalized_text: str) -> list[str]:
+        """Parse simple arithmetic expressions into keypad button taps ending with '='."""
+        op_map = {
+            "+": "+",
+            "plus": "+",
+            "add": "+",
+            "added": "+",
+            "-": "-",
+            "minus": "-",
+            "subtract": "-",
+            "*": "*",
+            "x": "*",
+            "into": "*",
+            "times": "*",
+            "multiply": "*",
+            "multiplied": "*",
+            "/": "/",
+            "÷": "/",
+            "divide": "/",
+            "divided": "/",
+            "by": "/",
+            "over": "/",
+        }
+        pattern = re.compile(
+            r"(\d+(?:\.\d+)?)\s*(plus|add(?:ed)?(?:\s+to)?|minus|subtract|times|multipl(?:y|ied)(?:\s+by)?|into|divided(?:\s+by)?|divide(?:\s+by)?|over|by|[+\-*x/÷])\s*(\d+(?:\.\d+)?)",
+            re.IGNORECASE,
+        )
+        for candidate in (normalized_text, goal_text):
+            if not candidate:
+                continue
+            m = pattern.search(candidate)
+            if not m:
+                continue
+            left, raw_op, right = m.group(1), m.group(2).lower().split()[0], m.group(3)
+            op = op_map.get(raw_op)
+            if op:
+                return [*list(left), op, *list(right), "="]
+        return []

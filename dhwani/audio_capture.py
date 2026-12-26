@@ -147,6 +147,8 @@ class VADProcessor:
         self.trailing_silence_s = 0.0
         self.total_elapsed_s = 0.0
         self.peak_rms = 0.0
+        self.speech_rms_ema = 0.0
+        self._quiet_tail_s = 0.0
         self.clipped = False
 
         self.done = False
@@ -227,6 +229,7 @@ class VADProcessor:
                     self.recorded_chunks.extend(list(self.pre_roll))
                     self.speech_duration_s = len(self.recorded_chunks) * chunk_s
                     self.trailing_silence_s = 0.0
+                    self.speech_rms_ema = rms
                     if on_speech_start:
                         on_speech_start()
             else:
@@ -244,20 +247,37 @@ class VADProcessor:
         # Active speech recording state
         self.recorded_chunks.append(arr)
         self.speech_duration_s += chunk_s
+        eff_end = max(
+            self.end_threshold,
+            min(self.start_threshold * 0.90, self.speech_rms_ema * 0.30) if self.speech_rms_ema > 0 else 0.0,
+        )
 
-        if rms < self.end_threshold:
+        # Bluetooth HFP mics often jump from ~25 RMS during calibration to ~190 RMS after AGC settles;
+        # treat sustained low-energy tail (<40% of active speech EMA) as silence too.
+        tail_cap = max(eff_end, self.speech_rms_ema * 0.38) if self.speech_rms_ema >= 450.0 else eff_end
+        if rms < tail_cap and self.speech_duration_s >= 0.8:
+            self._quiet_tail_s += chunk_s
+        else:
+            self._quiet_tail_s = 0.0
+
+        if rms < eff_end or self._quiet_tail_s >= max(0.75, self.cfg.silence_duration_s):
             self._above_end_streak = 0
             self.trailing_silence_s += chunk_s
             if (
                 self.speech_duration_s >= self.cfg.min_utterance_s
-                and self.trailing_silence_s >= self.cfg.silence_duration_s
+                and (
+                    self.trailing_silence_s >= self.cfg.silence_duration_s
+                    or self._quiet_tail_s >= max(0.75, self.cfg.silence_duration_s)
+                )
             ):
                 self.done = True
                 self.stop_reason = "endpoint_detected"
                 return True
         else:
             self._above_end_streak += 1
-            # Require either clear speech energy or 2 consecutive chunks above end_threshold
+            if rms >= self.start_threshold:
+                self.speech_rms_ema = 0.85 * self.speech_rms_ema + 0.15 * rms if self.speech_rms_ema > 0 else rms
+            # Require either clear speech energy or 2 consecutive chunks above eff_end
             # so a single 100ms ambient pop doesn't indefinitely reset the silence timer.
             if rms >= self.start_threshold or self._above_end_streak >= 2:
                 self.trailing_silence_s = 0.0

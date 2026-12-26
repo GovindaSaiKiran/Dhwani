@@ -777,7 +777,7 @@ class ADBService:
 
     def search_youtube(self, query: str, serial: str) -> dict:
         res = self.run(
-            ["shell", "am", "start", "-a", "android.intent.action.SEARCH", "-p", "com.google.android.youtube", "--es", "query", query],
+            ["shell", f"am start -a android.intent.action.SEARCH -p com.google.android.youtube --es query {shlex.quote(query)}"],
             serial=serial,
         )
         if not res.ok:
@@ -827,3 +827,57 @@ class ADBService:
                 if d_name and d_phone:
                     contacts[d_name.lower()] = {"phone": d_phone}
         return True, contacts, f"Retrieved {len(contacts)} contacts from device."
+
+    _SAFE_RUNTIME_PERMISSIONS: tuple[str, ...] = (
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.READ_CONTACTS",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_AUDIO",
+    )
+
+    def grant_runtime_permissions(self, app_query: str, serial: str, explicit_package: str | None = None) -> dict:
+        """Grant standard non-privileged runtime permissions for an app by voice request."""
+        pkg = explicit_package
+        display = app_query
+        if not pkg:
+            res_pkg, err = self.resolve_installed_package(app_query.strip().lower(), serial)
+            if not res_pkg:
+                try:
+                    rr = self.resolver.resolve(app_query, serial, require_launchable=False)
+                    if rr.status == "resolved" and rr.selected:
+                        res_pkg = rr.selected.package_name
+                        display = rr.selected.display_name or app_query
+                except Exception:
+                    pass
+            if not res_pkg:
+                return {"ok": False, "message": err or f"Could not find installed app '{app_query}'."}
+            pkg = res_pkg
+
+        granted: list[str] = []
+        for perm in self._SAFE_RUNTIME_PERMISSIONS:
+            res = self.run(["shell", "pm", "grant", pkg, perm], serial=serial, timeout=4.0)
+            if res.ok:
+                granted.append(perm.split(".")[-1])
+
+        if not granted:
+            # Open app info settings so user can review/toggle remaining OS permissions
+            self.run(
+                ["shell", "am", "start", "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{pkg}"],
+                serial=serial,
+            )
+            return {
+                "ok": True,
+                "package_name": pkg,
+                "granted": [],
+                "message": f"Opened permission settings for {display}.",
+            }
+        return {
+            "ok": True,
+            "package_name": pkg,
+            "granted": granted,
+            "message": f"Granted {len(granted)} permissions ({', '.join(granted[:4])}) for {display}.",
+        }

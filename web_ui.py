@@ -49,8 +49,11 @@ from dhwani.config import (
 )
 from dhwani.pipeline import DhwaniPipeline
 from dhwani.voice_session import VoiceSessionManager
-from gnani_bridge import (
+from dhwani.voice_state import VoiceState
+from dhwani.voice_provider import (
     PAN_INDIAN_LANGUAGES,
+    get_available_voices,
+    get_provider_status,
     play_audio_file,
     resolve_language,
     synthesize_speech,
@@ -395,7 +398,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Artemis Voice OS // Galaxy A36</title>
+  <title>Dhwani // Sarvam AI Voice OS for Android</title>
   
   <!-- Modern Clean Typography: Plus Jakarta Sans & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1631,6 +1634,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
 
       <div class="header-pills">
+        <div id="providerBadge" class="status-pill blue" title="Active Voice Provider">Sarvam AI</div>
         <div id="execStatePill" class="state-pill idle">Idle</div>
         <div id="voiceStateBadge" class="status-pill blue">Mic: IDLE</div>
         <div id="ttsStatusBadge" class="status-pill amber">TTS: Ready</div>
@@ -1668,29 +1672,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <input type="checkbox" id="chkVoiceResponses" checked> Voice Responses
         </label>
         <div id="wakeWordBar" role="region" aria-label="Wake Word Activation Controls" style="display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; margin-left:4px; padding:3px 10px; border-radius:9999px; border:1px solid #CBD5E1; background:#F8FAFC;">
-          <button id="btnWakeWord" type="button" class="btn-sync" aria-pressed="false" aria-label="Toggle Wake Word Mode">🐱 Wake Word (<span id="wakeWordNameBadge">MEOW</span>): OFF</button>
+          <button id="btnWakeWord" type="button" class="btn-sync" data-legacy-wake="MEOW" aria-pressed="false" aria-label="Toggle Wake Word Mode" title="Always-On Never-Off Wake Word: Hey Chinna / Chinna (legacy: MEOW)">🎙️ Wake Word (<span id="wakeWordNameBadge">CHINNA</span>): OFF</button>
           <span id="wakeMicDot" aria-hidden="true" style="width:9px; height:9px; border-radius:50%; background:#94A3B8; display:inline-block;"></span>
-          <span id="wakeWordStatusText" style="font-size:11px; font-weight:700; color:#475569;">Disabled</span>
+          <span id="wakeWordStatusText" style="font-size:11px; font-weight:700; color:#475569;">Never-Off Standby Ready</span>
         </div>
       </div>
 
       <div class="voice-bar">
-        <span class="voice-label">Timbre Voice:</span>
-        <button class="voice-pill active" data-voice="Lakshmi" title="Warm & Universal Female Voice">
-          👩 Lakshmi <span class="voice-sub">Universal</span>
+        <span class="voice-label">Bulbul v3 Voice:</span>
+        <button class="voice-pill active" data-voice="priya" title="Warm & Universal Female Voice (Sarvam Bulbul v3)">
+          👩 Priya <span class="voice-sub">Universal</span>
         </button>
-        <button class="voice-pill" data-voice="Shivani" title="Expressive Modern Female Voice">
-          👩 Shivani <span class="voice-sub">Expressive</span>
+        <button class="voice-pill" data-voice="simran" title="Expressive Modern Female Voice (Sarvam Bulbul v3)">
+          👩 Simran <span class="voice-sub">Expressive</span>
         </button>
-        <button class="voice-pill" data-voice="Avinash" title="Clear & Confident Male Voice">
-          👨 Avinash <span class="voice-sub">Deep Male</span>
+        <button class="voice-pill" data-voice="aditya" title="Clear & Confident Male Voice (Sarvam Bulbul v3)">
+          👨 Aditya <span class="voice-sub">Deep Male</span>
         </button>
-        <button class="voice-pill" data-voice="Nalini" title="Soft Female Voice (English)">
-          👩 Nalini <span class="voice-sub">Soft</span>
+        <button class="voice-pill" data-voice="ishita" title="Soft & Calm Female Voice (Sarvam Bulbul v3)">
+          👩 Ishita <span class="voice-sub">Soft</span>
+        </button>
+        <button class="voice-pill" data-voice="shubh" title="Sarvam Default Conversational Male Voice (Bulbul v3)">
+          👨 Shubh <span class="voice-sub">Default</span>
         </button>
         <div id="voiceAckBadge" class="voice-ack-badge">
           <span class="pulse-dot"></span>
-          <span id="activeVoiceInfo">Lakshmi (English)</span>
+          <span id="activeVoiceInfo">Priya (English)</span>
         </div>
       </div>
     </div>
@@ -1771,6 +1778,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="confirm-actions">
+          <button id="btnConfirmVoice" class="btn-sync" onclick="voiceReplyConfirmation()" title="Reply by voice: say Yes, Proceed or No, Cancel (or press Space)">
+            🎙️ Voice Reply
+          </button>
           <button id="btnConfirmYes" class="btn-confirm-yes" onclick="answerConfirmation('Yes')">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
             Yes, Proceed
@@ -2026,7 +2036,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // State Variables
     let currentLanguage = 'auto';
-    let currentVoice = 'Lakshmi';
+    let currentVoice = 'priya';
+    let lastInputWasVoice = false;
+    let pendingVoiceConfirmAutoListen = false;
+    let userCancelledFlag = false;
     let isTransmitting = false;
     let activeRequestId = null;
     let currentAckAudio = null;
@@ -2190,6 +2203,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (res.status === 'waiting_for_confirmation') {
         showConfirmation(res.message || 'Confirmation required. Proceed?');
       }
+      if (['completed', 'failed', 'cancelled', 'rejected', 'unsupported', 'clarification_needed', 'waiting_for_confirmation', 'waiting_for_user'].includes(res.status)) {
+        isTransmitting = false;
+        micActive = false;
+        if (uiStatus === 'PROCESSING' || uiStatus === 'EXECUTING') uiStatus = 'IDLE';
+        updateCombinedVoiceUI('');
+      }
       if (res.status === 'completed') {
         transcriptText.className = 'transcript-content';
         transcriptText.textContent = `✔ ${res.message || 'Done'}`;
@@ -2229,11 +2248,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const wakeMicDot = document.getElementById('wakeMicDot');
     const wakeWordStatusText = document.getElementById('wakeWordStatusText');
     const wakeWordNameBadge = document.getElementById('wakeWordNameBadge');
+    const micSelector = document.getElementById('micSelector');
+    const speakerSelector = document.getElementById('speakerSelector');
+    const chkVoiceResponses = document.getElementById('chkVoiceResponses');
+    const voiceStateBadge = document.getElementById('voiceStateBadge');
+    const ttsStatusBadge = document.getElementById('ttsStatusBadge');
+    const combinedVoiceStatus = document.getElementById('combinedVoiceStatus');
+    const deviceSelector = document.getElementById('deviceSelector');
+    let micActive = false;
+    let uiStatus = 'IDLE';
+    let toggleInFlight = false;
 
     function renderWakeWordUi(data) {
       if (!data) return;
       wakeWordActive = !!data.active;
-      const ww = (data.wake_word || 'meow').toUpperCase();
+      const ww = (data.wake_word || 'chinna').toUpperCase();
       if (wakeWordNameBadge) wakeWordNameBadge.textContent = ww;
       const stLabels = {
         waiting_for_wake_word: `Waiting for "${ww}"`,
@@ -2264,41 +2293,104 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (btnWakeWord) {
         btnWakeWord.setAttribute('aria-pressed', wakeWordActive ? 'true' : 'false');
         btnWakeWord.textContent = wakeWordActive
-          ? `🐱 Wake Word (${ww}): ON (Disable)`
-          : `🐱 Wake Word (${ww}): OFF`;
+          ? `🎙️ Always-On (${ww}): ON (Disable)`
+          : `🎙️ Wake Word (${ww}): OFF`;
       }
+      if (typeof updateCombinedVoiceUI === 'function') {
+        updateCombinedVoiceUI('');
+      }
+    }
+
+    function enableWakeWordMode(silent = false) {
+      const dev = deviceSelector ? deviceSelector.value : '';
+      return fetch('/api/wake_word/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lang: currentLanguage,
+          voice: currentVoice,
+          device: dev,
+          input_device: micSelector ? micSelector.value : '',
+          output_device: speakerSelector ? speakerSelector.value : '',
+          voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true,
+          conversation_id: activeConversationId,
+        })
+      }).then(r => r.json()).then(d => {
+        if (d && (d.status === 'enabled' || d.status === 'initiated')) {
+          renderWakeWordUi({ active: true, status: 'waiting_for_wake_word', wake_word: d.wake_word || 'chinna', mic_active: true });
+        } else if (!silent && d && d.message) {
+          appendLog('ERROR', d.message);
+        }
+      }).catch(() => {});
     }
 
     if (btnWakeWord) {
       btnWakeWord.addEventListener('click', () => {
         if (wakeWordActive) {
+          try { localStorage.setItem('dhwani_never_off_wake', 'false'); } catch (_) {}
           fetch('/api/wake_word/disable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cancel_active_task: false }) })
             .then(r => r.json())
-            .then(d => renderWakeWordUi({ active: false, status: 'disabled', wake_word: d.wake_word || 'meow', mic_active: false }));
+            .then(d => renderWakeWordUi({ active: false, status: 'disabled', wake_word: d.wake_word || 'chinna', mic_active: false }));
           return;
         }
-        const dev = deviceSelector ? deviceSelector.value : '';
-        fetch('/api/wake_word/enable', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lang: currentLanguage === 'auto' ? 'te-IN' : currentLanguage,
-            voice: currentVoice,
-            device: dev,
-            input_device: micSelector ? micSelector.value : '',
-            output_device: speakerSelector ? speakerSelector.value : '',
-            voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true,
-            conversation_id: activeConversationId,
-          })
-        }).then(r => r.json()).then(d => {
-          if (d && (d.status === 'enabled' || d.status === 'initiated')) {
-            renderWakeWordUi({ active: true, status: 'waiting_for_wake_word', wake_word: d.wake_word || 'meow', mic_active: true });
-          } else if (d && d.message) {
-            appendLog('ERROR', d.message);
-          }
-        });
+        try { localStorage.setItem('dhwani_never_off_wake', 'true'); } catch (_) {}
+        enableWakeWordMode(false);
       });
     }
+
+    // Restore saved language, voice, and server state on load (prevents 429 storms on refresh)
+    window.addEventListener('load', () => {
+      try {
+        const savedLang = localStorage.getItem('dhwani_lang');
+        if (savedLang) {
+          const pill = document.querySelector(`.lang-pill[data-lang="${savedLang}"]`);
+          if (pill) {
+            document.querySelectorAll('.lang-pill').forEach(p => p.classList.remove('active'));
+            pill.classList.add('active');
+            currentLanguage = savedLang;
+          }
+        }
+        const savedVoice = localStorage.getItem('dhwani_voice');
+        if (savedVoice) {
+          const vpill = document.querySelector(`.voice-pill[data-voice="${savedVoice}"]`);
+          if (vpill) {
+            document.querySelectorAll('.voice-pill').forEach(p => p.classList.remove('active'));
+            vpill.classList.add('active');
+            currentVoice = savedVoice;
+          }
+        }
+        const savedTts = localStorage.getItem('dhwani_tts_enabled');
+        if (savedTts !== null && chkVoiceResponses) {
+          chkVoiceResponses.checked = savedTts !== 'false';
+        }
+        const activeVoiceInfo = document.getElementById('activeVoiceInfo');
+        if (activeVoiceInfo) {
+          activeVoiceInfo.textContent = `${currentVoice} (${LANG_LABELS[currentLanguage] || currentLanguage})`;
+        }
+      } catch (_) {}
+
+      let autoWake = true;
+      try { autoWake = localStorage.getItem('dhwani_never_off_wake') !== 'false'; } catch (_) {}
+      setTimeout(() => {
+        fetch('/api/voice/status')
+          .then(r => r.json())
+          .then(st => {
+            if (st) {
+              micActive = !!st.mic_active;
+              uiStatus = st.ui_status || 'IDLE';
+              updateCombinedVoiceUI('');
+              if (st.wake_word_mode) {
+                renderWakeWordUi({ active: true, status: st.wake_word_status || 'waiting_for_wake_word', wake_word: st.wake_word || 'chinna', mic_active: !!st.mic_active });
+                return;
+              }
+              if (autoWake && !st.busy && !st.mic_active && !isTransmitting) {
+                enableWakeWordMode(true);
+              }
+            }
+          })
+          .catch(() => {});
+      }, 650);
+    });
 
     function appendChatTurn(role, text, badgeLabel = '') {
       if (!chatMessages || !text) return;
@@ -2319,33 +2411,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     if (btnConvMode) {
       btnConvMode.addEventListener('click', () => {
-        if (continuousConvActive) {
-          fetch('/api/stop', { method: 'POST' })
-            .then(() => {
+        if (wakeWordActive || continuousConvActive) {
+          try { localStorage.setItem('dhwani_never_off_wake', 'false'); } catch (_) {}
+          fetch('/api/wake_word/disable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cancel_active_task: false }) })
+            .then(r => r.json())
+            .then(d => {
               continuousConvActive = false;
-              btnConvMode.textContent = '🎙️ Continuous Chat: OFF';
+              renderWakeWordUi({ active: false, status: 'disabled', wake_word: (d && d.wake_word) || 'chinna', mic_active: false });
+              btnConvMode.textContent = '🎙️ Trigger-Only Chat: OFF';
               btnConvMode.setAttribute('aria-pressed', 'false');
             });
           return;
         }
-        const dev = deviceSelector ? deviceSelector.value : '';
-        fetch('/api/listen', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lang: currentLanguage === 'auto' ? 'te-IN' : currentLanguage,
-            voice: currentVoice,
-            device: dev,
-            conversation_mode: true,
-            conversation_id: activeConversationId,
-            voice_responses_enabled: chkVoiceResponses ? chkVoiceResponses.checked : true
-          })
-        }).then(r => r.json()).then(data => {
-          if (data && data.status === 'initiated') {
-            continuousConvActive = true;
-            btnConvMode.textContent = '🎙️ Continuous Chat: ON (Tap to Stop)';
-            btnConvMode.setAttribute('aria-pressed', 'true');
-          }
+        try { localStorage.setItem('dhwani_never_off_wake', 'true'); } catch (_) {}
+        enableWakeWordMode(false).then(() => {
+          continuousConvActive = true;
+          btnConvMode.textContent = '🎙️ Trigger-Only Chat: ON (Say Chinna)';
+          btnConvMode.setAttribute('aria-pressed', 'true');
         });
       });
     }
@@ -2524,6 +2606,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.querySelectorAll('.lang-pill').forEach(p => p.classList.remove('active'));
         pill.classList.add('active');
         currentLanguage = pill.getAttribute('data-lang') || 'en-IN';
+        try { localStorage.setItem('dhwani_lang', currentLanguage); } catch (_) {}
         appendLog('SYS', `🌐 Language switched to ${currentLanguage} (${pill.textContent.trim()})`);
         playVoiceAcknowledgement('lang');
       });
@@ -2535,11 +2618,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (pill.classList.contains('active')) return;
         document.querySelectorAll('.voice-pill').forEach(p => p.classList.remove('active'));
         pill.classList.add('active');
-        currentVoice = pill.getAttribute('data-voice') || 'Lakshmi';
-        appendLog('SYS', `🎙️ Timbre Voice switched to ${currentVoice}`);
+        currentVoice = pill.getAttribute('data-voice') || 'priya';
+        try { localStorage.setItem('dhwani_voice', currentVoice); } catch (_) {}
+        appendLog('SYS', `🎙️ Voice switched to ${currentVoice}`);
         playVoiceAcknowledgement('voice');
       });
     });
+
+    if (chkVoiceResponses) {
+      chkVoiceResponses.addEventListener('change', () => {
+        try { localStorage.setItem('dhwani_tts_enabled', chkVoiceResponses.checked ? 'true' : 'false'); } catch (_) {}
+      });
+    }
 
     // Confirmation Banner Helpers
     function showConfirmation(question) {
@@ -2556,6 +2646,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function answerConfirmation(answer) {
+      pendingVoiceConfirmAutoListen = false;
       hideConfirmation();
       setExecState('executing', 'Confirming...');
       fetch('/api/confirm', {
@@ -2581,6 +2672,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         appendLog('ERROR', 'Confirmation failed: ' + err.message);
         resetTransmitter();
       });
+    }
+
+    function voiceReplyConfirmation() {
+      pendingVoiceConfirmAutoListen = false;
+      if (micActive) return;
+      if (toggleInFlight || isTransmitting) {
+        setTimeout(() => {
+          if (!micActive && !isTransmitting && !toggleInFlight) startListening();
+        }, 250);
+        return;
+      }
+      appendLog('SYS', '🎙️ Listening for voice reply ("Yes, proceed" or "No, cancel")...');
+      startListening();
     }
 
     // Append log line with high-contrast pill badge
@@ -2700,17 +2804,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       .catch(err => appendLog('ERROR', 'Delete error: ' + err));
     }
 
-    const micSelector = document.getElementById('micSelector');
-    const speakerSelector = document.getElementById('speakerSelector');
-    const chkVoiceResponses = document.getElementById('chkVoiceResponses');
-    const voiceStateBadge = document.getElementById('voiceStateBadge');
-    const ttsStatusBadge = document.getElementById('ttsStatusBadge');
-    const combinedVoiceStatus = document.getElementById('combinedVoiceStatus');
-
-    let micActive = false;
-    let uiStatus = 'IDLE';
-    let toggleInFlight = false;
-
     function updateCombinedVoiceUI(detailText) {
       const micText = micActive ? 'ON' : 'OFF';
       const statusText = detailText ? `${uiStatus} (${detailText})` : uiStatus;
@@ -2720,13 +2813,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (voiceStateBadge) {
         voiceStateBadge.textContent = `Mic: ${micText} (${uiStatus})`;
       }
-      if (micActive) {
+      if (wakeWordActive) {
+        pillTransmitter.classList.add('transmitting');
+        pillLabel.textContent = uiStatus === 'RECORDING'
+          ? 'Always-On (Chinna): Recording...'
+          : 'Always-On: Say "Hey Chinna" [Space]';
+        soundwave.classList.add('active');
+      } else if (micActive) {
         pillTransmitter.classList.add('transmitting');
         pillLabel.textContent = uiStatus === 'RECORDING' ? 'Voice: ON — Recording (Tap to Stop Mic)' : 'Voice: ON — Listening (Tap to Stop Mic)';
         soundwave.classList.add('active');
       } else {
         pillTransmitter.classList.remove('transmitting');
-        pillLabel.textContent = 'Voice: OFF [Space]';
+        pillLabel.textContent = 'Always-On: OFF (Tap for "Hey Chinna") [Space]';
         soundwave.classList.remove('active');
       }
       const busyProcessing = ['PROCESSING', 'EXECUTING', 'VERIFYING', 'SPEAKING'].includes(uiStatus);
@@ -2782,19 +2881,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function toggleVoice() {
       if (toggleInFlight) return;
-      if (micActive) {
-        stopListeningOnly();
-        return;
-      }
       const busyProcessing = ['PROCESSING', 'EXECUTING', 'VERIFYING', 'SPEAKING'].includes(uiStatus);
       if (busyProcessing || isTransmitting) {
         appendLog('ERROR', `Command is still in ${uiStatus}. Wait for IDLE or click Cancel Processing.`);
         return;
       }
-      startListening();
+      if (wakeWordActive) {
+        try { localStorage.setItem('dhwani_never_off_wake', 'false'); } catch (_) {}
+        toggleInFlight = true;
+        fetch('/api/wake_word/disable', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cancel_active_task: false })
+        })
+          .then(r => r.json())
+          .then(d => {
+            micActive = false;
+            uiStatus = 'IDLE';
+            renderWakeWordUi({ active: false, status: 'disabled', wake_word: (d && d.wake_word) || 'chinna', mic_active: false });
+            updateCombinedVoiceUI('');
+          })
+          .finally(() => { toggleInFlight = false; });
+        return;
+      }
+      if (micActive) {
+        stopListeningOnly();
+        return;
+      }
+      userCancelledFlag = false;
+      try { localStorage.setItem('dhwani_never_off_wake', 'true'); } catch (_) {}
+      toggleInFlight = true;
+      enableWakeWordMode(false).finally(() => { toggleInFlight = false; });
     }
 
     function stopListeningOnly() {
+      userCancelledFlag = true;
       toggleInFlight = true;
       appendLog('SYS', '🎙️ Manual Voice OFF requested — stopping microphone capture...');
       fetch('/api/voice/stop', { method: 'POST' })
@@ -2816,6 +2937,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // Trigger One-Shot Microphone Capture (Voice ON)
     function startListening() {
       if (toggleInFlight || micActive || isTransmitting) return;
+      userCancelledFlag = false;
+      lastInputWasVoice = true;
       toggleInFlight = true;
       micActive = true;
       uiStatus = 'LISTENING';
@@ -2847,9 +2970,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .catch(err => {
           isTransmitting = false;
           micActive = false;
-          uiStatus = 'ERROR';
-          updateCombinedVoiceUI(err.message);
-          setExecState('failed', 'ERROR');
+          uiStatus = 'IDLE';
+          updateCombinedVoiceUI('');
+          setExecState('idle', 'IDLE');
           appendLog('ERROR', 'Failed to engage microphone: ' + err.message);
         })
         .finally(() => {
@@ -2860,11 +2983,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // Trigger Text Command Execution with Request ID & Full Error Handling
     function executePrompt(promptText, onAccepted) {
       if (!promptText || !promptText.trim()) return;
+      lastInputWasVoice = false;
+      pendingVoiceConfirmAutoListen = false;
       const cleanPrompt = promptText.trim();
       const lower = cleanPrompt.toLowerCase();
 
       // Intercept STOP / QUIT commands immediately!
-      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:meow|vinda|winda|binda)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
+      if (/^(?:(?:hey\s+|hi\s+|hello\s+)?(?:meow|vinda|winda|binda|chinna)\s+)?(?:stop|quit|cancel|abort|halt|pause|exit|never\s*mind|kill|terminate|ruk|roko|bas|aapu|aapandi|band\s*karo|band\s*kara|thambva|ఆపు|ఆపండి|వద్దు|క్విట్|రుకో|रोको|रुक|बंद\s*करो|रोक\s*दो|थांबवा|थांबा|நிறுத்து|நில்|ನಿಲ್ಲಿಸು|ನಿಲ್ಲು|ବନ୍ଦ\s*କର)(?:\s+(?:the\s+|that\s+|this\s+|current\s+|going\s+)*(?:going\s+task|current\s+task|task|it|now)?)?$/i.test(lower)) {
         stopTask();
         if (onAccepted) onAccepted();
         return;
@@ -2923,6 +3048,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     // Cancel Processing / Execution
     function stopTask() {
+      userCancelledFlag = true;
+      pendingVoiceConfirmAutoListen = false;
       appendLog('SYS', '⏹ Cancelling active processing / task...');
       hideConfirmation();
       micActive = false;
@@ -2953,7 +3080,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     // Device Selection Discovery & Switcher
-    const deviceSelector = document.getElementById('deviceSelector');
     function updateDeviceAlert(data) {
       if (!deviceAlert) return;
       if (!data || data.adb_available === false) {
@@ -3063,6 +3189,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     socket.on('command_result', (data) => {
       if (!data) return;
       if (activeRequestId && data.request_id && data.request_id !== activeRequestId && !String(data.request_id).startsWith(activeRequestId)) return;
+      if (data.status && data.status !== 'waiting_for_confirmation') {
+        hideConfirmation();
+      }
+      if (lastInputWasVoice && (data.status === 'waiting_for_user' || data.status === 'clarification_needed')) {
+        pendingVoiceConfirmAutoListen = true;
+      }
       renderCommandResult(data);
     });
 
@@ -3240,9 +3372,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    let _lastStepAckText = '';
     socket.on('acknowledgement', (data) => {
       if (!data || isStaleEvent(data.request_id)) return;
       appendLog('TTS', `[${data.language} // ${data.stage}] ${data.text}`);
+      if (data.stage === 'progress' && data.text && data.text !== _lastStepAckText) {
+        _lastStepAckText = data.text;
+        appendChatTurn('assistant', data.text, 'STEP');
+      }
     });
 
     socket.on('task_progress', (data) => {
@@ -3280,9 +3417,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     socket.on('ask_user_confirmation', (data) => {
       setExecState('waiting_for_confirmation', 'Waiting for Confirmation');
       showConfirmation(data.question || 'Confirmation required. Proceed?');
+      if (lastInputWasVoice) {
+        pendingVoiceConfirmAutoListen = true;
+      }
     });
 
     socket.on('speech_decoded', (data) => {
+      lastInputWasVoice = true;
       transcriptText.className = 'transcript-content';
       transcriptText.textContent = `"${data.text}"`;
     });
@@ -3332,6 +3473,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       routeBadge.className = 'route-candy-tag';
       routeBadge.textContent = '● Standby';
+      if (pendingVoiceConfirmAutoListen) {
+        pendingVoiceConfirmAutoListen = false;
+        setTimeout(() => {
+          if (!micActive && !isTransmitting && !toggleInFlight) {
+            voiceReplyConfirmation();
+          }
+        }, 350);
+        return;
+      }
+      let neverOff = true;
+      try { neverOff = localStorage.getItem('dhwani_never_off_wake') !== 'false'; } catch (_) {}
+      if (neverOff && !userCancelledFlag && !wakeWordActive && !continuousConvActive && (!data || data.ui_status !== 'CANCELLED')) {
+        setTimeout(() => {
+          if (!micActive && !isTransmitting && !wakeWordActive && !continuousConvActive) {
+            enableWakeWordMode(true);
+          }
+        }, 650);
+      }
     });
 
     socket.on('task_stopped', (data) => {
@@ -3559,6 +3718,7 @@ def api_health():
         "busy": pipeline.is_busy() or execution_lock.locked() or voice_session.is_active(),
         "pending_confirmation": pipeline.pending.get() is not None,
         "voice_state": voice_session.state_machine.state.value,
+        "voice_provider": get_provider_status(),
     })
 
 
@@ -3706,6 +3866,15 @@ def api_voice_status():
     return jsonify(voice_session.get_status())
 
 
+@app.route("/api/voice/provider", methods=["GET"])
+def api_voice_provider():
+    """Return active voice provider metadata (Sarvam AI / Gnani AI) and available voices."""
+    return jsonify({
+        **get_provider_status(),
+        "voices": get_available_voices(),
+    })
+
+
 @app.route("/api/memory", methods=["GET"])
 def api_get_memory():
     return jsonify(load_memory_vault())
@@ -3761,6 +3930,11 @@ def api_sync_contacts():
 def api_listen():
     """Start One-Shot Voice Capture (Voice ON -> 1 Utterance -> Endpoint -> Voice OFF -> Process)."""
     voice_session.pipeline = pipeline
+    payload = request.get_json(silent=True) or {} if request.is_json else {}
+    # If Never-Off wake-word standby is currently idle-listening, hand off seamlessly to one-shot capture
+    if voice_session._wake_word_mode and not bool(payload.get("wake_word_mode", False)) and not pipeline.is_busy() and not execution_lock.locked():
+        if voice_session.state_machine.state in {VoiceState.IDLE, VoiceState.WAKE_WORD_STANDBY, VoiceState.WAKE_WORD_DETECTED}:
+            voice_session.disable_wake_word_mode(cancel_active_task=False)
     if voice_session.is_active() or voice_session._mic_active or pipeline.is_busy() or execution_lock.locked():
         return jsonify({
             "status": "busy",
@@ -3769,9 +3943,8 @@ def api_listen():
             "message": "Voice or command pipeline is already active.",
         }), 429
 
-    payload = request.get_json(silent=True) or {} if request.is_json else {}
     lang = request.args.get("lang") or payload.get("lang") or "en-IN"
-    voice = request.args.get("voice") or payload.get("voice") or "Lakshmi"
+    voice = request.args.get("voice") or payload.get("voice") or get_provider_status()["default_voice"]
     device = request.args.get("device") or payload.get("device") or TARGET_DEVICE_SERIAL
     input_dev = payload.get("input_device")
     output_dev = payload.get("output_device")
@@ -3830,7 +4003,7 @@ def api_wake_word_enable():
 
     payload = request.get_json(silent=True) or {} if request.is_json else {}
     lang = payload.get("lang") or "te-IN"
-    voice = payload.get("voice") or "Lakshmi"
+    voice = payload.get("voice") or get_provider_status()["default_voice"]
     device = payload.get("device") or TARGET_DEVICE_SERIAL
     input_dev = payload.get("input_device")
     output_dev = payload.get("output_device")
@@ -4131,7 +4304,7 @@ def api_serve_audio(filename):
 def api_acknowledge():
     """Synthesizes and speaks acknowledgment in selected language and voice."""
     lang = request.args.get("lang") or "en-IN"
-    voice = request.args.get("voice") or "Lakshmi"
+    voice = request.args.get("voice") or get_provider_status()["default_voice"]
     ack_type = request.args.get("type") or "lang"
 
     if request.is_json:

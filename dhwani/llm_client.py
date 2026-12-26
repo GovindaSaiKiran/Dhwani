@@ -40,6 +40,16 @@ class DhwaniLLMClient:
         self._genai_client = None
         self._http = requests.Session()
 
+    def _get_sarvam_key(self) -> str:
+        return (os.getenv("SARVAM_API_KEY") or "").strip()
+
+    def _get_sarvam_chat_model(self) -> str:
+        return (os.getenv("SARVAM_CHAT_MODEL") or "sarvam-105b-conversations").strip()
+
+    def _get_sarvam_vision_model(self) -> str:
+        # Open-weight multimodal model hosted on Sarvam Token Factory (/v2)
+        return (os.getenv("SARVAM_VISION_MODEL") or "gemma4").strip()
+
     def _get_gemini_key(self) -> str:
         return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 
@@ -49,7 +59,7 @@ class DhwaniLLMClient:
     def is_configured(self) -> bool:
         if os.getenv("DHWANI_DISABLE_LLM", "").strip() == "1":
             return False
-        return bool(self._get_gemini_key() or self._get_openrouter_key())
+        return bool(self._get_sarvam_key() or self._get_gemini_key() or self._get_openrouter_key())
 
     def _ensure_genai(self):
         with self._lock:
@@ -70,12 +80,65 @@ class DhwaniLLMClient:
         temperature: float = 0.3,
         image_bytes: bytes | None = None,
         mime_type: str = "image/png",
+        require_json: bool = False,
     ) -> LLMResponse:
         if os.getenv("DHWANI_DISABLE_LLM", "").strip() == "1":
             return LLMResponse(ok=False, text="", error="LLM disabled via DHWANI_DISABLE_LLM=1")
 
         t0 = time.perf_counter()
         last_err = "No LLM API key configured."
+
+        # 0. Sarvam AI Chat Completions V2 (Sarvam 105B Conversations for text; Token Factory Gemma 4 31B for vision)
+        sarvam_key = self._get_sarvam_key()
+        if sarvam_key:
+            sarvam_model = self._get_sarvam_vision_model() if image_bytes else self._get_sarvam_chat_model()
+            if image_bytes:
+                import base64
+                b64 = base64.b64encode(image_bytes).decode("ascii")
+                sarvam_user_content: Any = [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ]
+            else:
+                sarvam_user_content = user_prompt
+            try:
+                r = self._http.post(
+                    "https://api.sarvam.ai/v2/chat/completions",
+                    headers={
+                        "api-subscription-key": sarvam_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": sarvam_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": sarvam_user_content},
+                        ],
+                        "max_completion_tokens": max_output_tokens,
+                        "temperature": temperature,
+                    },
+                    timeout=self.timeout_s,
+                )
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if r.status_code == 200:
+                    data = r.json()
+                    raw_text = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                    parsed = self._extract_json(raw_text)
+                    if raw_text and (not require_json or parsed is not None):
+                        return LLMResponse(
+                            ok=True,
+                            text=raw_text,
+                            parsed_json=parsed,
+                            provider="sarvam",
+                            model=sarvam_model,
+                            latency_ms=round(dt_ms, 2),
+                        )
+                    if raw_text and require_json and parsed is None:
+                        last_err = f"Sarvam {sarvam_model} returned non-JSON visual output; falling back."
+                else:
+                    last_err = f"Sarvam Chat HTTP {r.status_code}"
+            except Exception as exc:
+                last_err = sanitize_diagnostic_text(str(exc))
 
         # 1. Native Gemini via installed google.genai SDK
         if self._get_gemini_key():
@@ -205,13 +268,7 @@ class DhwaniLLMClient:
             temperature=temperature,
             image_bytes=image_bytes,
             mime_type=mime_type,
-        )
-
-        return LLMResponse(
-            ok=False,
-            text="",
-            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            error=last_err,
+            require_json=True,
         )
 
     @staticmethod

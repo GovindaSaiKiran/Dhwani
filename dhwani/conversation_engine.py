@@ -97,18 +97,50 @@ _COMPLETE_DETERMINISTIC_INTENTS = {
     "SET_BRIGHTNESS",
     "SET_ALARM",
     "CAMERA_CAPTURE",
+    "READ_SCREEN",
+    "PERMISSION_ACTION",
+    "TAP_CONTROL",
+    "GRANT_APP_PERMISSIONS",
+    "CLEAR_BACKGROUND_APPS",
+    "READ_NOTIFICATIONS",
 }
 
 _CONFIRM_YES_WORDS = {
-    "yes", "y", "ok", "okay", "confirm", "proceed", "sure",
-    "haan", "ha", "ji", "avunu", "sare", "sre", "cheyyi", "chey", "pampu",
-    "అవును", "సరే", "ఓకే", "చేయండి", "పంపు", "पंपु", "हाँ", "ठीक है", "हां",
+    "yes", "y", "ok", "okay", "confirm", "proceed", "sure", "go ahead", "do it", "send", "send it", "next",
+    "yes proceed", "ok proceed", "okay proceed", "please proceed", "yes please",
+    "yes open", "yes open it", "yes send", "yes send it", "yes call",
+    "haan", "ha", "ji", "haan ji", "haan karo", "theek hai",
+    "avunu", "sare", "sre", "cheyyi", "chey", "pampu", "avunu cheyyi", "sare cheyyi",
+    "అవును", "సరే", "ఓకే", "చేయండి", "చేయి", "పంపు", "అవును చేయండి", "సరే చేయండి",
+    "पंपु", "हाँ", "ठीक है", "हां", "हाँ कर दो", "हां करो",
 }
 _CONFIRM_NO_WORDS = {
-    "no", "n", "cancel", "stop", "abort", "dont", "don't",
-    "nahi", "vaddu", "oddu", "ledu", "illai", "beda", "nako",
-    "వద్దు", "కాదు", "ఆపు", "रद्द", "नहीं", "मत करो", "रोको",
+    "no", "n", "cancel", "stop", "abort", "dont", "don't", "never mind",
+    "no cancel", "cancel it", "dont do it", "don't do it", "no thanks", "skip",
+    "nahi", "nahi cancel", "mat karo", "vaddu", "oddu", "vaddu cancel", "ledu", "illai", "beda", "nako",
+    "వద్దు", "కాదు", "ఆపు", "వద్దు ఆపు", "రద్దు", "రద్దు చేయి",
+    "रद्द", "नहीं", "मत करो", "रोको", "नहीं रद्द करो", "नहीं रहने दो",
 }
+
+def _match_confirmation_reply(raw_text: str, normalized_text: str) -> str | None:
+    """Match natural spoken Yes/No confirmation replies (including multi-word phrases)."""
+    for candidate in (raw_text, normalized_text):
+        cleaned = re.sub(r"[,!?.।]+", " ", (candidate or "").strip().lower())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        if cleaned in _CONFIRM_YES_WORDS:
+            return "yes"
+        if cleaned in _CONFIRM_NO_WORDS:
+            return "no"
+        tokens = set(cleaned.split())
+        yes_hit = bool(tokens & {"yes", "proceed", "confirm", "avunu", "haan", "అవును", "సరే", "हाँ", "हां"})
+        no_hit = bool(tokens & {"no", "cancel", "abort", "stop", "vaddu", "oddu", "nahi", "వద్దు", "కాదు", "ఆపు", "नहीं", "रद्द"})
+        if no_hit and not yes_hit:
+            return "no"
+        if yes_hit and not no_hit:
+            return "yes"
+    return None
 
 
 @dataclass
@@ -160,11 +192,67 @@ def _choose_response_lang(
 ) -> str:
     if language_hint and language_hint.lower() != "auto":
         return language_hint
-    if detection.primary_language and detection.primary_language != "auto":
-        if detection.primary_language == "en-IN" and detection.mixture_label == "Tenglish":
+    if detection.primary_language and detection.primary_language not in {"auto", "unknown"}:
+        if detection.primary_language == "en" and detection.mixture_label == "Tenglish":
             return "te-IN"
-        return detection.primary_language
-    return prefs.get("preferred_language") or "te-IN"
+        if detection.primary_language == "en" and detection.mixture_label == "Hinglish (hi+en)":
+            return "hi-IN"
+        if detection.primary_language == "en" and detection.mixture_label == "Tanglish (ta+en)":
+            return "ta-IN"
+        from dhwani.voice_provider import resolve_language
+        return resolve_language(detection.primary_language)
+    return prefs.get("preferred_language") or "en-IN"
+
+
+_LANG_NAMES_FOR_PROMPT: dict[str, str] = {
+    "en-IN": "natural, warm, concise Indian English (1-3 short sentences). Do NOT reply in Telugu or Hindi unless the user spoke Telugu or Hindi.",
+    "te-IN": "natural everyday spoken Telugu (Telugu script, 1-3 short sentences suitable for speech). Avoid stiff textbook words.",
+    "hi-IN": "natural everyday spoken Hindi (Devanagari script, 1-3 short sentences suitable for speech).",
+    "ta-IN": "natural everyday spoken Tamil (Tamil script, 1-3 short sentences suitable for speech).",
+    "kn-IN": "natural everyday spoken Kannada (Kannada script, 1-3 short sentences suitable for speech).",
+    "ml-IN": "natural everyday spoken Malayalam (Malayalam script, 1-3 short sentences suitable for speech).",
+    "bn-IN": "natural everyday spoken Bengali (Bengali script, 1-3 short sentences suitable for speech).",
+    "mr-IN": "natural everyday spoken Marathi (Devanagari script, 1-3 short sentences suitable for speech).",
+    "gu-IN": "natural everyday spoken Gujarati (Gujarati script, 1-3 short sentences suitable for speech).",
+    "pa-IN": "natural everyday spoken Punjabi (Gurmukhi script, 1-3 short sentences suitable for speech).",
+    "or-IN": "natural everyday spoken Odia (Odia script, 1-3 short sentences suitable for speech).",
+}
+
+_TRANSLATE_REQ_RE = re.compile(
+    r"^(?:please\s+)?(?:translate|how\s+(?:do\s+you|to)\s+say)\s+[\"']?(?P<phrase>.+?)[\"']?\s+(?:to|into|in)\s+(?P<target_lang>[a-zA-Z]+)\s*[?.!]*$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_llm_action_command(action_cmd: str | None, intent_name: str | None, entities: dict[str, Any]) -> str | None:
+    """Convert structured pseudocode like 'open_app:com.whatsapp' into clean commands for intent.py."""
+    if not action_cmd:
+        if intent_name == "OPEN_APP":
+            app_val = entities.get("app_name") or entities.get("target") or entities.get("app")
+            if app_val:
+                return f"open {app_val}"
+        return None
+    s = action_cmd.strip()
+    m_open = re.match(r"^(?:open_app|launch_app)\s*:\s*(.+)$", s, re.IGNORECASE)
+    if m_open:
+        raw_app = m_open.group(1).strip()
+        # Map known package names like com.whatsapp -> whatsapp
+        from dhwani.config import APP_REGISTRY
+        for key, info in APP_REGISTRY.items():
+            if info.get("package", "").lower() == raw_app.lower():
+                return f"open {key}"
+        cleaned = re.sub(r"^(?:com|in|org)\.(?:android|google\.android\.apps?|sec\.android\.app)\.", "", raw_app, flags=re.IGNORECASE)
+        cleaned = cleaned.replace(".", " ").strip()
+        return f"open {cleaned}"
+    m_call = re.match(r"^(?:call_contact|call|dial)\s*:\s*(.+)$", s, re.IGNORECASE)
+    if m_call:
+        return f"call {m_call.group(1).strip()}"
+    m_wa = re.match(r"^(?:send_whatsapp|whatsapp)\s*:\s*(.+)$", s, re.IGNORECASE)
+    if m_wa:
+        tgt = entities.get("target") or m_wa.group(1).strip()
+        msg = entities.get("message") or ""
+        return f"send whatsapp to {tgt} saying {msg}".strip()
+    return s
 
 
 def format_natural_outcome_response(
@@ -320,8 +408,9 @@ class ConversationalEngine:
 
         # 1. Handle active pending confirmation carefully (bound strictly to its question/request_id!)
         if active_pending_confirmation:
-            is_yes = (low in _CONFIRM_YES_WORDS) or (raw_low in _CONFIRM_YES_WORDS)
-            is_no = (low in _CONFIRM_NO_WORDS) or (raw_low in _CONFIRM_NO_WORDS)
+            reply_match = _match_confirmation_reply(raw_clean, clean)
+            is_yes = reply_match == "yes"
+            is_no = reply_match == "no"
             if is_yes:
                 return DialogueDecision(
                     decision_type="ACTION_REQUEST",
@@ -646,6 +735,71 @@ class ConversationalEngine:
                             is_fast_path_bypass=True,
                         )
 
+        # 3c. Direct translation request via Sarvam Mayura (mayura:v1)
+        m_tr = _TRANSLATE_REQ_RE.match(raw_clean)
+        if m_tr:
+            phrase = m_tr.group("phrase").strip()
+            tgt_raw = m_tr.group("target_lang").strip()
+            try:
+                from sarvam_bridge import is_supported_language, resolve_language, translate_text
+                if is_supported_language(tgt_raw):
+                    tgt_code = resolve_language(tgt_raw)
+                    ok_tr, translated, _ = translate_text(phrase, target_language_code=tgt_code, source_language_code="auto")
+                    if ok_tr and translated:
+                        if resp_lang.startswith("te"):
+                            reply_tr = f"{tgt_raw} లో దీన్ని ఇలా అంటారు: {translated}"
+                        elif resp_lang.startswith("hi"):
+                            reply_tr = f"{tgt_raw} में इसे ऐसे कहते हैं: {translated}"
+                        else:
+                            reply_tr = f"In {tgt_raw}, that is: {translated}"
+                        return DialogueDecision(
+                            decision_type="INFORMATION_REQUEST",
+                            response_text=reply_tr,
+                            language=resp_lang,
+                            topic="translation",
+                            intent_name="TRANSLATE",
+                            entities={"source_text": phrase, "target_language": tgt_code, "translated_text": translated},
+                            llm_used=False,
+                        )
+            except Exception:
+                pass
+
+        # 3d. Explicit multi-step or compound Android action bypass (prevents LLM from dropping steps or over-clarifying)
+        if active_pt is None and det_intent is not None and det_intent.execution_route == "ARTEMIS":
+            from dhwani.multitask import split_multitask_clauses
+            mt_clauses = split_multitask_clauses(clean or raw_clean)
+            has_compound_action = len(mt_clauses) > 1
+            is_question_or_chat = bool(
+                not has_compound_action
+                and (
+                    raw_clean.rstrip().endswith("?")
+                    or re.match(r"^(?:who|what|when|where|why|how|tell\s+me|explain|can\s+you\s+explain)\b", raw_low)
+                    or _GREETING_OR_CHAT_HINT.match(raw_clean)
+                )
+            )
+            if not is_question_or_chat:
+                has_explicit_ui_action = bool(
+                    has_compound_action
+                    or re.search(
+                        r"\b(?:open|launch|select|click|tap|press|scroll|swipe|search|play|set\s+alarm|turn\s+on|turn\s+off|install|download|share)\b",
+                        clean or raw_clean,
+                        re.IGNORECASE,
+                    )
+                )
+                if has_explicit_ui_action:
+                    return DialogueDecision(
+                        decision_type="CONFIRMATION_REQUIRED" if det_intent.requires_confirmation else "ACTION_REQUEST",
+                        response_text=det_intent.confirmation_prompt or "",
+                        language=resp_lang,
+                        topic="multitask",
+                        intent_name=det_intent.intent,
+                        action_command=raw_clean,
+                        entities=dict(det_intent.entities),
+                        requires_confirmation=det_intent.requires_confirmation,
+                        confirmation_prompt=det_intent.confirmation_prompt,
+                        is_fast_path_bypass=True,
+                    )
+
         # 4. Handle active PendingTask slot-filling BEFORE calling full open LLM when possible,
         # OR let LLM decide if this turn answers the pending slot vs switches topic!
         if self.llm.is_configured():
@@ -685,17 +839,21 @@ class ConversationalEngine:
         acc_mode = prefs.get("accessibility_mode", "standard")
         style_mode = prefs.get("response_style", "warm_brief")
 
+        lang_directive = _LANG_NAMES_FOR_PROMPT.get(
+            resp_lang,
+            f"natural everyday speech in language '{resp_lang}' (1-3 short sentences).",
+        )
         system_prompt = (
-            "You are Dhwani (ధ్వని), a warm, patient, respectful Telugu-first AI smartphone assistant "
-            "built for elderly users, rural Telugu speakers, and blind/low-vision users.\n"
+            "You are Dhwani (ధ్వని), a warm, patient, respectful Pan-Indian AI smartphone assistant "
+            "built for elderly users, rural citizens, and blind/low-vision users.\n"
             "STRICT PERSONA & SAFETY RULES:\n"
-            "1. Speak in natural everyday spoken Telugu (unless the user prefers another language) — warm, friendly, simple, concise (1-3 short sentences suitable for text-to-speech). Avoid stiff textbook words or technical jargon.\n"
+            f"1. MANDATORY OUTPUT LANGUAGE: Write `response_text` strictly in {lang_directive}\n"
             "2. Be transparent that you are an AI assistant; NEVER claim to be human.\n"
             "3. Distinguish carefully between:\n"
             "   - CHAT: greetings, small talk, emotional reassurance, general chat (NEVER set action_command!).\n"
             "   - INFORMATION_REQUEST: general questions, smartphone guidance, health/daily advice, explaining how things work. If live real-time data (today's weather, live train status, bank balance) isn't available to you directly, state that honestly!\n"
-            "   - CLARIFICATION_REQUIRED: missing required detail (e.g. missing message body for WhatsApp, missing contact name, ambiguous recipient/app). Ask ONLY ONE clear question while retaining previously collected entities in 'entities'!\n"
-            "   - ACTION_REQUEST: clear smartphone action (open app, settings, battery status, screenshot, flashlight, navigation, multi-step UI goal). Provide a clean English command in 'action_command'. NEVER generate shell/adb commands.\n"
+            "   - CLARIFICATION_REQUIRED: missing required detail (e.g. missing message body for WhatsApp, missing contact name, ambiguous recipient/app). Ask ONLY ONE clear question while retaining previously collected entities in 'entities'! NEVER return CLARIFICATION_REQUIRED if the user gave a complete new standalone command like 'open YouTube' or 'open WhatsApp' (topic changes override earlier unrelated turns!).\n"
+            "   - ACTION_REQUEST: clear smartphone action (open app, settings, battery status, screenshot, flashlight, navigation, multi-step UI goal). `action_command` MUST be a clean plain English phrase like 'open whatsapp', 'open youtube', 'turn on flashlight', 'increase volume', NEVER 'open_app:...' or package names or shell/adb commands. NEVER drop the second step of a multi-step command (e.g. for 'open Calculator and compute 100 plus 200', keep ALL steps in action_command, NOT just 'open calculator').\n"
             "   - CONFIRMATION_REQUIRED: complete sensitive action (calling someone, sending WhatsApp/SMS, closing an app, financial/deleting actions). Set requires_confirmation=true and ask a simple Yes/No confirmation question.\n"
             "   - CANCELLATION: user wants to cancel/stop/forget the pending request.\n"
             "   - CONTEXT_UPDATE: user corrected a field in the active pending_task (e.g. 'not Rahul, message Nanna').\n"
@@ -737,6 +895,18 @@ class ConversationalEngine:
         entities = d.get("entities") if isinstance(d.get("entities"), dict) else {}
         missing = d.get("missing_entities") if isinstance(d.get("missing_entities"), list) else []
         req_conf = bool(d.get("requires_confirmation", False))
+        action_cmd = _sanitize_llm_action_command(action_cmd, intent_name, entities)
+
+        # Anti-truncation guard: never let LLM reduce a multi-clause command ('Calculator open chesi 100+200...') to just 'open calculator'
+        from dhwani.multitask import split_multitask_clauses
+        if len(split_multitask_clauses(norm_clean)) > 1 and action_cmd and re.match(r"^(?:open|launch)\s+[a-z0-9\s]{2,25}$", action_cmd.strip(), re.IGNORECASE):
+            action_cmd = raw_clean
+            intent_name = "COMPLEX_TASK"
+
+        # Opening an app is never sensitive; promote out of false confirmation
+        if intent_name == "OPEN_APP" and dtype == "CONFIRMATION_REQUIRED":
+            dtype = "ACTION_REQUEST"
+            req_conf = False
 
         # Safety sanitization: block any raw adb/shell attempts suggested by model
         if action_cmd and re.search(r"\b(?:adb\s+shell|rm\s+-rf|su\s+-c|factory\s+reset)\b", action_cmd, re.IGNORECASE):
@@ -745,10 +915,13 @@ class ConversationalEngine:
             resp_txt = "క్షమించండి, భద్రతా కారణాల వల్ల ఆ పని చేయలేను." if resp_lang.startswith("te") else "That operation is blocked for safety."
 
         # If sensitive action is ready with no missing entities, enforce confirmation gate
-        if dtype == "ACTION_REQUEST" and intent_name in {"SEND_WHATSAPP", "CALL_CONTACT", "CLOSE_APP"}:
-            if not missing:
-                dtype = "CONFIRMATION_REQUIRED"
-                req_conf = True
+        if intent_name in {"SEND_WHATSAPP", "CALL_CONTACT", "CLOSE_APP"} and not missing:
+            if dtype in {"ACTION_REQUEST", "CLARIFICATION_REQUIRED"}:
+                if (intent_name == "CALL_CONTACT" and entities.get("target")) or (
+                    intent_name == "SEND_WHATSAPP" and entities.get("target") and entities.get("message")
+                ) or intent_name == "CLOSE_APP":
+                    dtype = "CONFIRMATION_REQUIRED"
+                    req_conf = True
 
         # Handle multi-turn WhatsApp/Call slot completeness
         if intent_name == "SEND_WHATSAPP" and (not entities.get("target") or not entities.get("message")):

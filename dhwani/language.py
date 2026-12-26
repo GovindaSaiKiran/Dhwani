@@ -83,16 +83,19 @@ _MARATHI_DEVANAGARI_HINTS = (
 
 _ROMANIZED_MARKERS: dict[str, set[str]] = {
     "te": {
-        "cheyyi", "cheyi", "chey", "che", "cheyandi", "cheyagalava", "teruvu", "teravandi", "pampu", "pettu",
+        "cheyyi", "cheyi", "chey", "che", "cheyandi", "cheyagalava", "cheyava", "cheyyava",
+        "okasari", "na", "teruvu", "teravandi", "pampu", "pettu",
         "aapu", "aapandi", "vaddu", "avunu", "kaadu", "nanna", "amma", "kottu",
         "penchu", "tagginchu", "theesko", "teeyyi", "veliginchu", "aarpu",
         "entha", "undi", "cheppu", "choodu", "vellu", "vellandi", "konchem", "dayachesi",
+        "ela", "unnavu", "unnaru", "bagunnava", "bagunnara", "emiti", "enti", "andi",
     },
     "hi": {
         "kholo", "khol", "karo", "bhejo", "lagao", "roko", "ruko", "band",
         "chalu", "jalao", "badhao", "ghatao", "kam", "haan", "nahi", "papa",
         "mummy", "dikhao", "lo", "rakho", "batao", "chalao", "wapas",
         "kitni", "kitna", "hai", "jao", "chalo", "bhai", "zara", "thoda", "kardo",
+        "kaise", "kaisa", "ho", "kya", "aap", "mera", "namaste",
     },
     "ta": {
         "thira", "pannu", "pannunga", "anuppu", "podu", "niruthu", "nillu",
@@ -327,8 +330,8 @@ INDIC_ACTION_SYNONYMS: list[tuple[str, str]] = [
     (r"(?<!\S)(?:వెళ్ళండి|వెళ్ళు|వెళ్ళిపో|vellu|vellandi|जाओ|चलो|jao|chalo|போங்க|போ|po|ponga|ಹೋಗು|ಹೋಗಿ|hogu|പോകൂ|പോകുക|poku|যাও|যান|जा|જાઓ|ਜਾਓ)(?!\S)", "go"),
 
     # Open (all 10+ languages + polite/colloquial forms + transliterations)
-    (r"(?<!\S)(?:తెరవండి|తెరువు|ఓపెన్\s*చేయగలవా|ఓపెన్\s*చేయవా|ఓపెన్\s*చేయండి|ఓపెన్\s*చేయి|ఓపెన్\s*చెయ్యి|ఓపెన్|teruvu|teravandi|open\s*cheyandi|open\s*cheyyi|open\s*cheyi|open\s*chey|open\s*che)(?!\S)", "open"),
-    (r"(?<!\S)(?:खोलो|खोलिए|खोलें|खोल\s*दो|ओपन\s*कर\s*दो|ओपन\s*करो|kholo|kholiye|open\s*karo)(?!\S)", "open"),
+    (r"(?<!\S)(?:తెరవండి|తెరువు|ఓపెన్\s*చేయగలవా|ఓపెన్\s*చేయవా|ఓపెన్\s*చేయండి|ఓపెన్\s*చేయి|ఓపెన్\s*చెయ్యి|ఓపెన్|teruvu|teravandi|open\s*cheyagalava|open\s*cheyava|open\s*cheyyava|open\s*cheyandi|open\s*cheyyi|open\s*cheyi|open\s*chey|open\s*che)(?!\S)", "open"),
+    (r"(?<!\S)(?:खोलो|खोलिए|खोलें|खोल\s*दो|ओपन\s*कर\s*दो|ओपन\s*करो|kholo|kholiye|khol\s*do|kholdo|open\s*kardo|open\s*kar\s*do|open\s*karo)(?!\S)", "open"),
     (r"(?<!\S)(?:திறக்கவும்|திறவுங்கள்|திறங்க|திற|தெர|ஓபன்\s*பண்ணுங்க|ஓபன்\s*பண்ணு|thira|open\s*pannu|open\s*pannunga)(?!\S)", "open"),
     (r"(?<!\S)(?:ತೆರೆಯಿರಿ|ತೆರೆ|ಓಪನ್\s*ಮಾಡಿ|ಓಪನ್\s*ಮಾಡು|tereyiri|tere|open\s*madu|open\s*madi)(?!\S)", "open"),
     (r"(?<!\S)(?:തുറക്കൂ|തുറക്കുക|തുറക്കു|ഓപ്പൺ\s*ആക്കൂ|ഓപ്പൺ\s*ആക്കുക|ഓപ്പൺ\s*ചെയ്യൂ|thurakku|thurakkuka|thura)(?!\S)", "open"),
@@ -345,8 +348,8 @@ INDIC_ACTION_SYNONYMS: list[tuple[str, str]] = [
     (r"(?:మూసివేయి|మూయి|క్లోజ్\s*చేయి|क्लोज़\s*करो|क्लोज\s*करो|बंद\s*कर\s*दो|மூடு|க்ளோஸ்\s*பண்ணு|ಮುಚ್ಚು|അടയ്ക്കൂ|বন্ধ\s*করে\s*দাও|बंद\s*करा|બંધ\s*કરો|ਬੰਦ\s*ਕਰੋ)", "close"),
 
     # Call
-    (r"(?:కాల్\s*చేయండి|కాల్\s*చేయి|కాల్\s*చెయ్యి|ఫోన్\s*చేయి|ఫోన్\s*చెయ్యి|\bcall\s*cheyi\b|\bcall\s*cheyyi\b|\bphone\s*cheyi\b)", "call"),
-    (r"(?:कॉल\s*करो|फोन\s*लगाओ|कॉल\s*लगाओ|\bcall\s*karo\b|\bphone\s*lagao\b)", "call"),
+    (r"(?:కాల్\s*చేయండి|కాల్\s*చేయి|కాల్\s*చెయ్యి|ఫోన్\s*చేయి|ఫోన్\s*చెయ్యి|\bcall\s*cheyava\b|\bcall\s*cheyyava\b|\bcall\s*cheyi\b|\bcall\s*cheyyi\b|\bphone\s*cheyava\b|\bphone\s*cheyi\b)", "call"),
+    (r"(?:कॉल\s*करो|फोन\s*लगाओ|कॉल\s*लगाओ|\bcall\s*kardo\b|\bcall\s*kar\s*do\b|\bcall\s*karo\b|\bphone\s*lagao\b)", "call"),
     (r"(?:கால்\s*பண்ணு|போன்\s*போடு|\bcall\s*pannu\b|\bphone\s*podu\b)", "call"),
     (r"(?:ಕಾಲ್\s*ಮಾಡು|ಫೋನ್\s*ಮಾಡು|\bcall\s*madu\b)", "call"),
     (r"(?:വിളിക്കൂ|കോൾ\s*ചെയ്യൂ|\bvilikku\b)", "call"),
@@ -436,9 +439,10 @@ def normalize_command(raw_text: str, detection: LanguageDetectionResult | None =
     # Strip polite/colloquial conversational particles (only outside 'saying / type / message' content)
     if not re.search(r"\b(?:saying|type|message|search)\b", text, re.IGNORECASE):
         text = re.sub(
-            r"(?:^|\s+)(?:please|plz|kindly|could\s+you|can\s+you|would\s+you|"
-            r"bhai|yaar|bro|దయచేసి|కొంచెం|జరా|जरा|ज़रा|थोड़ा|थोड़ी|कृपया|भाई|यार|"
-            r"கொஞ்சம்|தயவுசெய்து|கிருபயா|ಸ್ವಲ್ಪ|ദയവായി|দয়া\s*করে|कृपया|જરા|ਕਿਰਪਾ\s*ਕਰਕੇ|"
+            r"(?:^|\s+)(?:hello|hi|hey|please|plz|kindly|could\s+you|can\s+you|would\s+you|"
+            r"okasari|oka\s+sari|ek\s+baar|na\s+phone[\-\s]*lo|phone[\-\s]*lo|in\s+my\s+phone|my\s+phone|phone\s+mein|"
+            r"bhai|yaar|bro|దయచేసి|కొంచెం|ఒకసారి|జరా|जरा|ज़रा|थोड़ा|थोड़ी|एक\s+बार|कृपया|भाई|यार|"
+            r"கொஞ்சம்|தயவுசெய்து|கிருபயா|ಸ್ವಲ್ಪ|ദയവായി|দয়া\s*করে|જરા|ਕਿਰਪਾ\s*ਕਰਕੇ|"
             r"dayachesi|konchem|zara|thoda|kripaya)(?=\s|$)",
             " ",
             text,
@@ -446,7 +450,7 @@ def normalize_command(raw_text: str, detection: LanguageDetectionResult | None =
         )
         # Clean Telugu/Tenglish postposition 'ni' before open/close/call (e.g. 'Big B ni open che')
         text = re.sub(r"\s+\bni\b(?=\s+(?:open|close|call|launch|turn)\b)", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s+\b(?:che|chey|cheyi|cheyyi|cheyandi)\b(?=$|\s)", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s+\b(?:che|chey|cheyi|cheyyi|cheyandi|cheyava|cheyyava|cheyagalava)\b(?=$|\s)", "", text, flags=re.IGNORECASE)
     # Strip trailing standalone Indic auxiliary imperatives left over after noun/verb swap
     text = re.sub(
         r"(?:^|\s+)(?:చేయి|చెయ్యి|చేయండి|करो|करें|कर\s*दो|पண்ணு|பண்ணு|பண்ணுங்கள்|பண்ணுங்க|ಮಾಡು|ಮಾಡಿ|ചെയ്യൂ|ചെയ്യുക|করো|করুন|करा|કરો|ਕਰੋ|କର)(?=\s|$)",

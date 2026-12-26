@@ -51,7 +51,7 @@ _CLAUSE_VERB_HINTS = (
 
 _SPLIT_PATTERNS = re.compile(
     rf"\s*(?:;|,\s*(?:and|then)\s+|,\s*(?=(?:{_CLAUSE_VERB_HINTS})\b)|\band\s+then\b|\bafter\s+that\b|\bthen\b|"
-    rf"\bchesi\b|\btarvatha\b|చేసి|తరువాత|"
+    rf"\bchesi\b|\bcheshaaka\b|\bchesaka\b|\btarvatha\b|\btarvata\b|\bkarke\b|చేసి|తరువాత|తర్వాత|करके|"
     rf"\band(?=\s+(?:{_CLAUSE_VERB_HINTS})\b))\s*",
     re.IGNORECASE,
 )
@@ -390,6 +390,7 @@ class HybridTaskExecutor:
         on_artemis_progress: Callable[[dict[str, Any]], None] | None = None,
         confirmed: bool = False,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_spoken_progress: Callable[[str], None] | None = None,
         lang: str = "te-IN",
     ) -> dict[str, Any]:
         """Run planned steps in topological/dependency order with verification and partial safety."""
@@ -497,6 +498,21 @@ class HybridTaskExecutor:
                     step.verification_evidence = (
                         f"ADB deterministic action verified in {step.duration_ms:.1f}ms"
                     )
+                    ack_txt = (
+                        f"స్టెప్ {step.step_id}: {step.title} పూర్తయింది."
+                        if str(lang).startswith("te")
+                        else f"Step {step.step_id} completed: {step.title}."
+                    )[:95]
+                    if on_artemis_progress:
+                        try:
+                            on_artemis_progress({"request_id": plan.task_id, "step": step.step_id, "status": "COMPLETED", "detail": ack_txt})
+                        except Exception:
+                            pass
+                    if on_spoken_progress and (idx + 1) < total_steps:
+                        try:
+                            on_spoken_progress(ack_txt)
+                        except Exception:
+                            pass
                     idx += 1
                     if on_plan_update:
                         on_plan_update(plan.to_dict())
@@ -575,6 +591,21 @@ class HybridTaskExecutor:
                         step.route = "GENERIC_UI_ENGINE"
                         step.result = ui_try.get("message", "UI action completed.")
                         step.verification_evidence = step.result
+                        ack_ui = (
+                            f"స్టెప్ {step.step_id}: {step.title} పూర్తయింది."
+                            if str(lang).startswith("te")
+                            else f"Step {step.step_id} completed: {step.title}."
+                        )[:95]
+                        if on_artemis_progress:
+                            try:
+                                on_artemis_progress({"request_id": plan.task_id, "step": step.step_id, "status": "COMPLETED", "detail": ack_ui})
+                            except Exception:
+                                pass
+                        if on_spoken_progress and (idx + 1) < total_steps:
+                            try:
+                                on_spoken_progress(ack_ui)
+                            except Exception:
+                                pass
                         idx += 1
                         if on_plan_update:
                             on_plan_update(plan.to_dict())
@@ -582,16 +613,27 @@ class HybridTaskExecutor:
 
             # Closed-Loop Universal Autonomous UI Engine BEFORE cold Artemis subprocess
             if self.autonomous is not None:
-                auto_trace = self.autonomous.run_goal(
-                    request_id=f"{plan.task_id}-s{step.step_id}",
-                    serial=serial,
-                    goal_text=effective_goal,
-                    normalized_text=step.raw_clause or effective_goal,
-                    confirmed=confirmed,
-                    lang=lang,
-                    is_cancelled=is_cancelled,
-                    on_event=on_event,
-                )
+                auto_kwargs: dict[str, Any] = {
+                    "request_id": f"{plan.task_id}-s{step.step_id}",
+                    "serial": serial,
+                    "goal_text": effective_goal,
+                    "normalized_text": step.raw_clause or effective_goal,
+                    "confirmed": confirmed,
+                    "lang": lang,
+                    "is_cancelled": is_cancelled,
+                    "on_event": on_event,
+                }
+                try:
+                    import inspect
+                    asig = inspect.signature(self.autonomous.run_goal)
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in asig.parameters.values())
+                    if has_varkw or "on_spoken_progress" in asig.parameters:
+                        auto_kwargs["on_spoken_progress"] = on_spoken_progress
+                    if has_varkw or "on_progress" in asig.parameters:
+                        auto_kwargs["on_progress"] = on_artemis_progress
+                except Exception:
+                    pass
+                auto_trace = self.autonomous.run_goal(**auto_kwargs)
                 autonomous_trace = auto_trace.to_dict()
                 if auto_trace.status == "waiting_for_confirmation":
                     step.status = "WAITING_FOR_USER"

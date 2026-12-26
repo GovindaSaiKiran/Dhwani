@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import re
 import threading
 import time
 import uuid
@@ -66,11 +67,12 @@ class DhwaniPipeline:
             preference_store=self.preferences,
         )
         self._exec_lock = threading.Lock()
+        self._active_req_id: str | None = None
         self._recent_requests: OrderedDict[str, dict] = OrderedDict()
         self._cancelled_requests: set[str] = set()
 
     def is_busy(self) -> bool:
-        return self._exec_lock.locked()
+        return self._exec_lock.locked() and (self._active_req_id not in self._cancelled_requests)
 
     def _remember_request(self, request_id: str, result: dict) -> None:
         self._recent_requests[request_id] = result
@@ -82,8 +84,9 @@ class DhwaniPipeline:
 
     def cancel_active(self, serial: str | None = None, request_id: str | None = None) -> dict:
         """Cancel active Artemis task cleanly without killing unrelated system processes."""
-        if request_id:
-            self._cancelled_requests.add(request_id)
+        target_id = request_id or self._active_req_id
+        if target_id:
+            self._cancelled_requests.add(target_id)
         artemis_stopped = self.artemis.cancel()
         self.pending.clear()
         if serial:
@@ -107,6 +110,7 @@ class DhwaniPipeline:
         request_id: str | None = None,
         emit_event=None,
         on_progress=None,
+        on_spoken_progress=None,
     ) -> dict:
         """Unified conversational entry point: Conversation -> DialogueDecision -> Safe Action Handoff."""
         req_id = request_id or str(uuid.uuid4())[:12]
@@ -268,6 +272,8 @@ class DhwaniPipeline:
             res = self.confirm_pending(decision.entities.get("answer", text), emit_event=emit_event)
         else:
             # Clear stale slot collection once action is ready to execute/confirm
+            if active_pending_now:
+                self.pending.clear()
             if ctx.pending_task is not None:
                 ctx.pending_task.status = PendingTaskStatus.EXECUTING
             action_cmd = decision.action_command or text
@@ -281,6 +287,7 @@ class DhwaniPipeline:
                 confirmed=False,
                 emit_event=emit_event,
                 on_progress=on_progress,
+                on_spoken_progress=on_spoken_progress,
             )
 
         st = res.get("status", "failed")
@@ -358,6 +365,7 @@ class DhwaniPipeline:
         confirmed: bool = False,
         emit_event=None,
         on_progress=None,
+        on_spoken_progress=None,
     ) -> dict:
         """Run the full command pipeline and return a structured ExecutionTrace dict."""
         req_id = request_id or str(uuid.uuid4())[:12]
@@ -625,13 +633,15 @@ class DhwaniPipeline:
             return res
         _record_stage("device_check", "success", dev_msg, dev_ms)
 
-        # 8. Execute under pipeline lock
-        if not self._exec_lock.acquire(blocking=False):
+        # 8. Execute under pipeline lock (allow brief wait if an old cancelled task is unwinding)
+        wait_s = 0.6 if (self._active_req_id and self._active_req_id in self._cancelled_requests) else 0.0
+        if not self._exec_lock.acquire(blocking=bool(wait_s), timeout=wait_s if wait_s else -1):
             msg = "Another command is currently executing. Wait for completion or click Stop."
             _record_stage("execution", "failed", msg, 0.0)
             timings_ms["total"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
             return self._build_response(req_id, "failed", intent_obj, detection, norm, msg, stages, timings_ms)
 
+        self._active_req_id = req_id
         try:
             t_exec = time.perf_counter()
             timings_mono["execution_started"] = time.monotonic()
@@ -644,11 +654,31 @@ class DhwaniPipeline:
                 )
 
             if intent_obj.execution_route == "FAST_PATH":
-                exec_res = self._execute_fast_path(intent_obj, target_serial)
+                exec_res = self._execute_fast_path(intent_obj, target_serial, confirmed=confirmed)
                 timings_mono["android_action_completed"] = time.monotonic()
                 timings_mono["execution_completed"] = timings_mono["android_action_completed"]
                 timings_mono["verification_completed"] = time.monotonic()
                 exec_ms = (time.perf_counter() - t_exec) * 1000.0
+
+                if not exec_res["ok"] and exec_res.get("requires_confirmation"):
+                    q_conf = exec_res.get("message") or "Please confirm this action."
+                    pending_payload = {
+                        "request_id": req_id,
+                        "type": "tap_control",
+                        "original_text": text,
+                        "selected_device": target_serial,
+                        "language_hint": language_hint or detection.primary_language,
+                        "question": q_conf,
+                    }
+                    self.pending.set(pending_payload)
+                    _record_stage("adb_execution", "waiting_for_confirmation", q_conf, exec_ms)
+                    _emit("ask_user_confirmation", {"question": q_conf, "pending": pending_payload})
+                    timings_ms["total"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+                    return self._build_response(
+                        req_id, "waiting_for_confirmation", intent_obj, detection, norm,
+                        q_conf, stages, timings_ms, pending=pending_payload,
+                        extra={"timings_mono": timings_mono},
+                    )
 
                 # Handle uninstalled app fallback or ambiguous app/Maps selection confirmation
                 if not exec_res["ok"] and exec_res.get("fallback"):
@@ -720,6 +750,27 @@ class DhwaniPipeline:
                     self._last_maps_diagnostics = exec_res["maps_diagnostics"]
                     _emit("maps_diagnostics", exec_res["maps_diagnostics"])
                 final_status = "completed" if exec_res["ok"] else "failed"
+                if (
+                    intent_obj.intent == "OPEN_APP"
+                    and exec_res["ok"]
+                    and "permission dialog" in str(exec_res.get("verification_evidence", "")).lower()
+                ):
+                    try:
+                        perm_snap = self.ui.observe_ui(target_serial, capture_screenshot=False, force_refresh=True, use_cache=False)
+                        opts = [e.label for e in perm_snap.interactive_elements[:5] if e.label]
+                        app_lbl = exec_res.get("display_name") or intent_obj.entities.get("app_name") or "App"
+                        if opts:
+                            final_status = "waiting_for_user"
+                            exec_res["message"] = (
+                                f"{app_lbl} opened and is asking for permission. Options: {', '.join(opts)}. "
+                                f"Say 'allow', 'while using the app', or 'don't allow'."
+                            )
+                            exec_res["spoken_te"] = (
+                                f"{app_lbl} ఓపెన్ అయింది మరియు అనుమతి అడుగుతోంది: {', '.join(opts)}. "
+                                "అలౌ చెయ్యి లేదా వద్దు అని చెప్పండి."
+                            )
+                    except Exception:
+                        pass
                 _record_stage("adb_execution", final_status, exec_res["message"], exec_ms)
                 timings_ms["total"] = round((time.perf_counter() - t_total_start) * 1000.0, 2)
                 app_op = None
@@ -794,6 +845,7 @@ class DhwaniPipeline:
                 on_artemis_progress=_progress_cb,
                 confirmed=confirmed,
                 on_event=emit_event,
+                on_spoken_progress=on_spoken_progress,
                 lang=language_hint or detection.primary_language,
             )
             exec_ms = (time.perf_counter() - t_exec) * 1000.0
@@ -860,6 +912,8 @@ class DhwaniPipeline:
             self._remember_request(req_id, res)
             return res
         finally:
+            if self._active_req_id == req_id:
+                self._active_req_id = None
             self._exec_lock.release()
 
     def confirm_pending(self, answer: str, emit_event=None) -> dict:
@@ -1077,7 +1131,7 @@ class DhwaniPipeline:
             emit_event=emit_event,
         )
 
-    def _execute_fast_path(self, intent: CommandIntent, serial: str) -> dict:
+    def _execute_fast_path(self, intent: CommandIntent, serial: str, confirmed: bool = False) -> dict:
         name = intent.intent
         ent = intent.entities
 
@@ -1128,9 +1182,9 @@ class DhwaniPipeline:
         if name == "SEARCH_YOUTUBE":
             return self.adb.search_youtube(ent["query"], serial)
         if name == "SEARCH_AMAZON":
-            return self.adb.search_ecommerce("amazon", ent["query"], serial)
+            return self._execute_ecommerce_search("amazon", ent["query"], serial)
         if name == "SEARCH_FLIPKART":
-            return self.adb.search_ecommerce("flipkart", ent["query"], serial)
+            return self._execute_ecommerce_search("flipkart", ent["query"], serial)
         if name == "SEARCH_PLAY_STORE":
             return self.adb.search_play_store(ent["query"], serial)
         if name == "TYPE_TEXT":
@@ -1151,6 +1205,34 @@ class DhwaniPipeline:
         if name == "SCROLL_UP":
             res = self.adb.run(["shell", "input", "swipe", "540", "600", "540", "1600", "300"], serial)
             return {"ok": res.ok, "message": "Scrolled up." if res.ok else res.message}
+
+        if name == "READ_SCREEN":
+            lang_code = ent.get("lang") or intent.detected_language or "en-IN"
+            rd = self.ui.read_visible_content(serial, lang=lang_code)
+            opts = rd.get("interactive_options") or []
+            msg = rd.get("message") or "Screen inspected."
+            if opts and len(msg) < 160:
+                msg = f"{msg} Buttons: {', '.join(opts[:5])}."
+            return {"ok": rd.get("ok", True), "message": msg, "spoken_te": rd.get("spoken_summary") if str(lang_code).startswith("te") else None}
+
+        if name == "GRANT_APP_PERMISSIONS":
+            return self.adb.grant_runtime_permissions(ent.get("app_query", ""), serial)
+
+        if name == "CLEAR_BACKGROUND_APPS":
+            return self._execute_clear_background_apps(serial)
+
+        if name == "READ_NOTIFICATIONS":
+            return self._execute_read_notifications(serial)
+
+        if name == "PERMISSION_ACTION":
+            return self._execute_permission_action(ent.get("choice", "allow"), serial)
+
+        if name == "TAP_CONTROL":
+            target_lbl = ent.get("target", "")
+            tap_res = self.ui.tap_element(serial, query=target_lbl, verify=True, allow_high_risk=confirmed)
+            if not tap_res.get("ok") and tap_res.get("needs_visual_fallback"):
+                tap_res = self.ui.tap_visual_fallback(serial, target_query=target_lbl, verify=True)
+            return tap_res
 
         if name in {
             "SEARCH_MAPS_NEARBY",
@@ -1182,6 +1264,195 @@ class DhwaniPipeline:
             return self._execute_daily_intent(intent, serial)
 
         return {"ok": False, "message": f"No fast-path executor registered for intent '{name}'."}
+
+    def _execute_clear_background_apps(self, serial: str) -> dict:
+        """Close all background/recent apps via ADB `am kill-all` + Recents 'Close all' button."""
+        self.adb.run(["shell", "am", "kill-all"], serial=serial, timeout=4.0)
+        self.adb.send_keyevent(187, "open recent apps", serial)
+        time.sleep(0.7)
+        closed_via_ui = False
+        try:
+            snap = self.ui.observe_ui(serial, capture_screenshot=False, force_refresh=True, use_cache=False)
+            for label in ("Close all", "Clear all", "CLEAR ALL", "CLOSE ALL"):
+                matches = self.ui.find_elements(snap, query=label)
+                if matches:
+                    cx, cy = matches[0][1].center
+                    tap_res = self.adb.run(["shell", "input", "tap", str(cx), str(cy)], serial=serial)
+                    if tap_res.ok:
+                        closed_via_ui = True
+                        break
+        except Exception:
+            pass
+        self.adb.send_keyevent(3, "go home", serial)
+        return {
+            "ok": True,
+            "message": "Closed all background and recent apps." if closed_via_ui else "Cleared background app processes and returned home.",
+            "spoken_te": "బ్యాక్‌గ్రౌండ్ యాప్స్ అన్నీ క్లోజ్ చేశాను.",
+        }
+
+    def _execute_read_notifications(self, serial: str) -> dict:
+        """Read recent non-system notifications via ADB dumpsys while redacting sensitive OTP codes."""
+        res = self.adb.run(["shell", "dumpsys", "notification", "--noredact"], serial=serial, timeout=6.0)
+        raw = getattr(res, "stdout", "") or ""
+        if not getattr(res, "ok", False) or not raw.strip():
+            return {
+                "ok": False,
+                "message": "Could not read notifications from the phone right now.",
+                "spoken_te": "ప్రస్తుతం ఫోన్ నోటిఫికేషన్లు చదవలేకపోతున్నాను.",
+            }
+
+        skip_pkgs = {
+            "android",
+            "com.android.systemui",
+            "com.google.android.gms",
+            "com.samsung.android.incallui",
+            "com.android.providers.downloads",
+        }
+        otp_trigger = re.compile(r"\b(?:otp|one[\s-]*time|verification|verify|passcode|pin|cvv|code)\b", re.IGNORECASE)
+        records = re.split(r"NotificationRecord\(", raw)
+        items: list[str] = []
+        seen: set[tuple[str, str, str]] = set()
+        for rec in records[1:]:
+            pkg_m = re.search(r"pkg=([^\s\)]+)", rec)
+            pkg = pkg_m.group(1) if pkg_m else ""
+            if pkg in skip_pkgs:
+                continue
+            title_m = re.search(r"android\.title=String\s*\(([^)]*)\)|android\.title=([^\n\r]+)", rec)
+            text_m = re.search(r"android\.text=String\s*\(([^)]*)\)|android\.text=([^\n\r]+)", rec)
+            title = ((title_m.group(1) if title_m.group(1) is not None else title_m.group(2)) or "").strip() if title_m else ""
+            body = ((text_m.group(1) if text_m.group(1) is not None else text_m.group(2)) or "").strip() if text_m else ""
+            if title == "null":
+                title = ""
+            if body == "null":
+                body = ""
+            if not title and not body:
+                continue
+            app_label = pkg.split(".")[-1].capitalize() if pkg else "App"
+            combined = f"{title} {body}".strip()
+            if otp_trigger.search(combined):
+                title = re.sub(r"\b\d{4,8}\b", "[REDACTED OTP]", title)
+                body = re.sub(r"\b\d{4,8}\b", "[REDACTED OTP]", body)
+            key = (app_label.lower(), title.lower(), body.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            summary = f"{app_label}: {title} - {body}" if (title and body) else f"{app_label}: {title or body}"
+            items.append(summary[:140])
+            if len(items) >= 4:
+                break
+
+        if not items:
+            return {
+                "ok": True,
+                "message": "No new notifications right now.",
+                "spoken_te": "ప్రస్తుతం కొత్త నోటిఫికేషన్లు ఏమీ లేవు.",
+            }
+        joined = "; ".join(items)
+        return {
+            "ok": True,
+            "message": f"Recent notifications: {joined}.",
+            "spoken_te": f"మీ తాజా నోటిఫికేషన్లు: {joined}.",
+        }
+
+    def _execute_ecommerce_search(self, site: str, query: str, serial: str) -> dict:
+        """Open Flipkart/Amazon search and read top visible product titles/prices like Jarvis."""
+        res = self.adb.search_ecommerce(site, query, serial)
+        if not res.get("ok"):
+            return res
+        site_name = site.title()
+        try:
+            time.sleep(1.5)
+            snap = self.ui.observe_ui(serial, capture_screenshot=False, force_refresh=True, use_cache=False)
+            if snap.hierarchy_available and snap.elements:
+                items: list[str] = []
+                for el in snap.elements:
+                    lbl = (el.label or "").strip()
+                    low = lbl.lower()
+                    if len(lbl) < 6 or len(lbl) > 120:
+                        continue
+                    if any(skip in low for skip in ("search", "cart", "wishlist", "filter", "sort", "login", "skip", "back", "home", "categories")):
+                        continue
+                    if ("₹" in lbl or "rs" in low or len(lbl.split()) >= 3) and lbl not in items:
+                        items.append(lbl)
+                    if len(items) >= 4:
+                        break
+                if items:
+                    preview = "; ".join(items[:3])
+                    return {
+                        "ok": True,
+                        "message": f"Searched {site_name} for '{query}'. Top visible results: {preview}. Say which one to open.",
+                        "spoken_te": f"{site_name} లో '{query}' వెతికాను. కనిపిస్తున్నవి: {preview}. ఏది తెరవాలో చెప్పండి.",
+                    }
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "message": f"Opened {site_name} search results for '{query}'.",
+            "spoken_te": f"{site_name} లో '{query}' కోసం శోధన ఫలితాలు తెరిచాను.",
+        }
+
+    def _execute_permission_action(self, choice: str, serial: str) -> dict:
+        """Handle live Android permission/dialog popups completely by voice."""
+        snap = self.ui.observe_ui(serial, capture_screenshot=False, force_refresh=True, use_cache=False)
+        if not snap.hierarchy_available:
+            return {"ok": False, "message": snap.error or "Could not read screen controls right now."}
+        if snap.sensitive_screen:
+            return {"ok": False, "message": f"Blocked on security screen: {snap.sensitive_reason}"}
+
+        candidates_by_choice: dict[str, list[str]] = {
+            "while_using": ["while using the app", "while using app", "only this time", "allow"],
+            "only_this_time": ["only this time", "allow once", "while using the app", "allow"],
+            "allow_always": ["allow all the time", "always allow", "allow"],
+            "allow": ["while using the app", "allow", "only this time", "continue", "ok", "grant", "accept"],
+            "deny": ["don't allow", "dont allow", "do not allow", "deny", "cancel", "decline", "no thanks"],
+        }
+        wanted = candidates_by_choice.get(choice, candidates_by_choice["allow"])
+        pool = [e for e in snap.elements if e.enabled and e.label and (e.clickable or "button" in (e.class_name or "").lower())]
+        if not pool:
+            pool = [e for e in snap.elements if e.enabled and e.label]
+
+        chosen_el = None
+        for target_phrase in wanted:
+            for el in pool:
+                if el.label.strip().lower() == target_phrase:
+                    chosen_el = el
+                    break
+            if chosen_el is not None:
+                break
+        if chosen_el is None:
+            for target_phrase in wanted:
+                for el in pool:
+                    if target_phrase in el.label.strip().lower():
+                        chosen_el = el
+                        break
+                if chosen_el is not None:
+                    break
+
+        if chosen_el is None:
+            visible_btns = [e.label for e in pool if e.clickable][:5]
+            hint = f" Visible buttons: {', '.join(visible_btns)}." if visible_btns else ""
+            return {"ok": False, "message": f"No '{choice.replace('_', ' ')}' permission button found on screen.{hint}"}
+
+        cx, cy = chosen_el.center
+        tap_res = self.adb.run(["shell", "input", "tap", str(cx), str(cy)], serial=serial)
+        self.ui.invalidate_observation(serial, reason="permission_tap")
+        if not tap_res.ok:
+            return {"ok": False, "message": f"Could not tap '{chosen_el.label}': {tap_res.message}"}
+
+        changed, post = self.ui.wait_for_ui_change(serial, snap.hierarchy_hash, snap.foreground_package, timeout_s=1.0, poll_interval_s=0.35)
+        if post.foreground_package and "permissioncontroller" in post.foreground_package.lower():
+            next_btns = [e.label for e in post.interactive_elements[:4] if e.label]
+            extra = f" Another permission dialog is open ({', '.join(next_btns)})." if next_btns else ""
+            return {
+                "ok": True,
+                "message": f"Tapped '{chosen_el.label}'.{extra}",
+                "spoken_te": f"'{chosen_el.label}' ఎంచుకున్నాను.{extra}",
+            }
+        return {
+            "ok": True,
+            "message": f"Tapped '{chosen_el.label}'" + (" and moved forward." if changed else "."),
+            "spoken_te": f"'{chosen_el.label}' అనుమతి ఇచ్చాను.",
+        }
 
     def _execute_daily_intent(self, intent: CommandIntent, serial: str) -> dict:
         """Execute Modules A, B, C, D, E, H, I workflows cleanly using DailyWorkflowCoordinator."""
@@ -1264,7 +1535,13 @@ class DhwaniPipeline:
             res = self.daily.adjust_brightness(ent.get("direction", "up"), serial, level_pct=ent.get("level_pct"))
             return {"ok": bool(res["ok"]), "message": res.get("spoken_te") if is_te else res["message"], "spoken_te": res.get("spoken_te")}
         if name == "SET_ALARM":
-            res = self.daily.set_alarm(int(ent.get("hour", 6)), int(ent.get("minute", 0)), ent.get("label", "Dhwani Alarm"), serial)
+            res = self.daily.set_alarm(
+                int(ent.get("hour", 6)),
+                int(ent.get("minute", 0)),
+                ent.get("label", "Dhwani Alarm"),
+                serial,
+                requested_date=ent.get("requested_date", ""),
+            )
             return {"ok": bool(res["ok"]), "message": res.get("spoken_te") if is_te else res["message"], "spoken_te": res.get("spoken_te")}
         if name == "CAMERA_CAPTURE":
             res = self.daily.open_camera_and_capture(bool(ent.get("take_photo", False)), serial)

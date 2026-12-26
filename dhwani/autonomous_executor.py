@@ -57,8 +57,8 @@ class AutonomousUIExecutor:
         self.adb = adb_service
         self.ui = ui_engine
         self.planner = planner or UniversalGoalPlanner(llm_client=getattr(ui_engine, "llm", None))
-        self.max_steps = max(1, int(max_steps))
-        self.max_consecutive_noops = max(1, int(max_consecutive_noops))
+        self.max_steps = max(1, int(max_steps if max_steps != 8 else 12))
+        self.max_consecutive_noops = max(1, int(max_consecutive_noops if max_consecutive_noops != 2 else 3))
 
     def run_goal(
         self,
@@ -72,6 +72,7 @@ class AutonomousUIExecutor:
         is_cancelled: Callable[[], bool] | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_spoken_progress: Callable[[str], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> AutonomousTrace:
         t_start = time.perf_counter()
         is_te = (lang or "").startswith("te")
@@ -120,6 +121,17 @@ class AutonomousUIExecutor:
             t_obs = time.perf_counter()
             snap = self.ui.observe_ui(serial, force_refresh=True, use_cache=False)
             metrics["observe_ms_total"] += (time.perf_counter() - t_obs) * 1000.0
+            if is_cancelled and is_cancelled():
+                return self._finish(
+                    request_id, serial, goal_text,
+                    status="cancelled",
+                    message=("సరే అండీ, ఈ పని ఆపేశాను." if is_te else "Task cancelled by user."),
+                    history=history,
+                    completed=completed_outcomes,
+                    last_snap=last_snap_summary,
+                    metrics=metrics,
+                    t_start=t_start,
+                )
             if snap.screenshot_path:
                 metrics["screenshot_calls"] += 1
             last_snap_summary = snap.summary_dict()
@@ -139,6 +151,17 @@ class AutonomousUIExecutor:
             metrics["plan_ms_total"] += step.latency_ms
             if step.llm_used:
                 metrics["llm_calls"] += 1
+            if is_cancelled and is_cancelled():
+                return self._finish(
+                    request_id, serial, goal_text,
+                    status="cancelled",
+                    message=("సరే అండీ, ఈ పని ఆపేశాను." if is_te else "Task cancelled by user."),
+                    history=history,
+                    completed=completed_outcomes,
+                    last_snap=last_snap_summary,
+                    metrics=metrics,
+                    t_start=t_start,
+                )
 
             # 3. VALIDATE terminal/pause/safety gates BEFORE acting
             if step.execution_method == "COMPLETE":
@@ -238,17 +261,26 @@ class AutonomousUIExecutor:
             seen_state_actions.add(sig)
 
             # 4. ACT
-            if on_spoken_progress and completed_outcomes == [] and step_idx == 1:
+            if on_progress:
                 try:
-                    on_spoken_progress(
-                        "చేస్తున్నానండీ..." if is_te else "Working on it..."
-                    )
+                    on_progress({"request_id": request_id, "step": step_idx, "status": "IN_PROGRESS", "detail": step.intended_outcome})
                 except Exception:
                     pass
 
             t_act = time.perf_counter()
             act_res = self._execute_single_step(serial, step, snap, lang=lang, allow_high_risk=confirmed)
             metrics["act_ms_total"] += (time.perf_counter() - t_act) * 1000.0
+            if is_cancelled and is_cancelled():
+                return self._finish(
+                    request_id, serial, goal_text,
+                    status="cancelled",
+                    message=("సరే అండీ, ఈ పని ఆపేశాను." if is_te else "Task cancelled by user."),
+                    history=history,
+                    completed=completed_outcomes,
+                    last_snap=last_snap_summary,
+                    metrics=metrics,
+                    t_start=t_start,
+                )
 
             # 5. VERIFY & RECORD
             rec = {
@@ -320,18 +352,33 @@ class AutonomousUIExecutor:
 
             if act_res.get("ok"):
                 completed_outcomes.append(step.intended_outcome)
-                # Read-only or explicit UI_READ goals succeed in one verified observation step
-                if step.execution_method == "UI_READ":
+                # Read-only or explicit UI_READ / UI_TAP_SEQUENCE with read_after succeed cleanly
+                if step.execution_method == "UI_READ" or (step.execution_method == "UI_TAP_SEQUENCE" and (step.parameters or {}).get("read_after")):
                     return self._finish(
                         request_id, serial, goal_text,
                         status="completed",
-                        message=act_res.get("message", "Read screen content."),
+                        message=act_res.get("message", "Completed UI action."),
                         history=history,
                         completed=completed_outcomes,
-                        last_snap=act_res.get("snapshot") or last_snap_summary,
+                        last_snap=act_res.get("snapshot") or act_res.get("post_snapshot") or last_snap_summary,
                         metrics=metrics,
                         t_start=t_start,
                     )
+                step_ack = (
+                    f"స్టెప్ {step_idx}: {step.intended_outcome}."
+                    if is_te
+                    else f"Step {step_idx}: {step.intended_outcome}."
+                )[:95]
+                if on_progress:
+                    try:
+                        on_progress({"request_id": request_id, "step": step_idx, "status": "COMPLETED", "detail": step_ack})
+                    except Exception:
+                        pass
+                if on_spoken_progress:
+                    try:
+                        on_spoken_progress(step_ack)
+                    except Exception:
+                        pass
                 if act_res.get("verified_ui_change") or step.execution_method in {"ADB_OPEN_APP", "UI_ENTER_TEXT", "UI_TOGGLE"}:
                     consecutive_noops = 0
                 else:
@@ -404,6 +451,48 @@ class AutonomousUIExecutor:
             return self.adb.send_keyevent(kc, str(params.get("description", f"keyevent {kc}")), serial)
         if m == "UI_TAP":
             return self.ui.tap_element(serial, query=tgt, snapshot=snap, verify=True, allow_high_risk=allow_high_risk)
+        if m == "UI_TAP_SEQUENCE":
+            labels = [str(x) for x in (params.get("sequence") or params.get("labels") or []) if str(x).strip()]
+            if not labels:
+                return {"ok": False, "message": "No button sequence provided."}
+            tapped: list[str] = []
+            cur_snap = snap
+            for lbl in labels:
+                matches = self.ui.find_elements(cur_snap, query=lbl, only_interactive=False)
+                if not matches:
+                    # Handle operator aliases on different Android Calculator apps (Samsung / Google)
+                    alt_map = {
+                        "+": ["plus", "add", "+"],
+                        "-": ["minus", "subtract", "−", "-"],
+                        "*": ["multiply", "times", "×", "x", "*"],
+                        "/": ["divide", "÷", "/"],
+                        "=": ["equals", "equal", "="],
+                    }
+                    for alt in alt_map.get(lbl, []):
+                        matches = self.ui.find_elements(cur_snap, query=alt, only_interactive=False)
+                        if matches:
+                            break
+                if not matches:
+                    return {"ok": False, "message": f"Button '{lbl}' not visible on current screen."}
+                cx, cy = matches[0][1].center
+                res = self.adb.run(["shell", "input", "tap", str(cx), str(cy)], serial=serial)
+                if not res.ok:
+                    return {"ok": False, "message": f"Tap failed on '{lbl}'."}
+                tapped.append(lbl)
+                time.sleep(0.12)
+            self.ui.invalidate_observation(serial, reason="tap_sequence")
+            if params.get("read_after"):
+                time.sleep(0.35)
+                post = self.ui.observe_ui(serial, capture_screenshot=False, force_refresh=True, use_cache=False)
+                texts = [t for t in (post.understanding.visible_text_blocks if post.understanding else []) if t]
+                summary = ", ".join(texts[:4]) if texts else f"Entered {''.join(tapped)}"
+                return {
+                    "ok": True,
+                    "verified_ui_change": True,
+                    "post_snapshot": post.summary_dict(),
+                    "message": f"Calculated on screen: {summary}",
+                }
+            return {"ok": True, "verified_ui_change": True, "message": f"Tapped sequence: {' '.join(tapped)}."}
         if m == "UI_LONG_PRESS":
             return self.ui.long_press_element(serial, query=tgt, snapshot=snap)
         if m == "UI_ENTER_TEXT":

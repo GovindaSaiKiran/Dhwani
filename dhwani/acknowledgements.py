@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from gnani_bridge import resolve_language
+from dhwani.voice_provider import resolve_language
 
 
 ACKNOWLEDGEMENTS: dict[str, dict[str, str]] = {
@@ -219,7 +219,7 @@ ACKNOWLEDGEMENTS: dict[str, dict[str, str]] = {
 
 
 def resolve_session_language(selected_lang: str | None, detected_lang: str | None = None) -> str:
-    """Keep a consistent Gnani language code throughout the session."""
+    """Keep a consistent BCP-47 language code throughout the session."""
     if selected_lang and selected_lang.strip().lower() != "auto":
         return resolve_language(selected_lang)
     if detected_lang and detected_lang != "unknown":

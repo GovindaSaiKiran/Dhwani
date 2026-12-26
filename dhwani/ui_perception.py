@@ -338,7 +338,7 @@ def visual_ground_target(
         '  "norm_y": 0-1000,\n'
         '  "risk_level": "LOW|MEDIUM|HIGH",\n'
         '  "confidence": 0.0-1.0,\n'
-        '  "visible_controls": [{"label": "...", "norm_x": 0, "norm_y": 0, "role": "button|input|tab|text"}]\n'
+        '  "visible_controls": [{"label": "...", "norm_x": 0, "norm_y": 0, "role": "button|input|tab|text"}] (max 5 key controls)\n'
         "}"
     )
     user_prompt = (
@@ -365,7 +365,7 @@ def visual_ground_target(
         user_prompt=user_prompt,
         image_bytes=send_bytes,
         mime_type=mime_type,
-        max_output_tokens=420,
+        max_output_tokens=900,
         temperature=0.1,
     )
     if not resp.ok or not isinstance(resp.parsed_json, dict):

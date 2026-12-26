@@ -740,8 +740,8 @@ class DailyWorkflowCoordinator:
             "spoken_te": f"స్క్రీన్ బ్రైట్‌నెస్ {'పెంచాను' if target >= cur_val else 'తగ్గించాను'}.",
         }
 
-    def set_alarm(self, hour: int, minute: int, label: str, serial: str) -> dict[str, Any]:
-        """Launch Android Clock SET_ALARM interface with visible UI confirmation."""
+    def set_alarm(self, hour: int, minute: int, label: str, serial: str, requested_date: str = "") -> dict[str, Any]:
+        """Set Android Clock alarm directly via SET_ALARM (SKIP_UI=true for blind/elderly hands-free use)."""
         h = max(0, min(23, int(hour)))
         m = max(0, min(59, int(minute)))
         msg = (label or "Dhwani Alarm").strip()
@@ -750,15 +750,30 @@ class DailyWorkflowCoordinator:
             f"--ei android.intent.extra.alarm.HOUR {h} "
             f"--ei android.intent.extra.alarm.MINUTES {m} "
             f"--es android.intent.extra.alarm.MESSAGE {shlex.quote(msg)} "
-            f"--ez android.intent.extra.alarm.SKIP_UI false"
+            f"--ez android.intent.extra.alarm.SKIP_UI true"
         )
         res = self.adb.run(["shell", cmd], serial=serial, timeout=5.0)
+        ampm_en = "PM" if h >= 12 else "AM"
+        h12 = h % 12 or 12
+        te_period = "రాత్రి" if h >= 20 else ("సాయంత్రం" if h >= 16 else ("మధ్యాహ్నం" if h >= 12 else "ఉదయం"))
+        req_date_clean = (requested_date or "").strip()
+        date_note_en = (
+            f" Note: Android Clock sets daily/weekday time rather than a specific calendar date ({req_date_clean})."
+            if req_date_clean
+            else ""
+        )
+        date_note_te = (
+            f" (గమనిక: Android అలారం '{req_date_clean}' తేదీకి కాకుండా {te_period} {h12}:{m:02d} సమయానికి సెట్ అవుతుంది.)"
+            if req_date_clean
+            else ""
+        )
         return {
             "ok": bool(res.ok),
             "hour": h,
             "minute": m,
-            "message": f"Opened Clock alarm screen for {h:02d}:{m:02d} ({msg})." if res.ok else res.message,
-            "spoken_te": f"{h:02d}:{m:02d} కి అలారం సెట్టింగ్ తెరిచాను. దయచేసి సేవ్ బటన్ ఒకసారి చూడండి.",
+            "requested_date": req_date_clean,
+            "message": (f"Set alarm for {h12}:{m:02d} {ampm_en} ({msg}).{date_note_en}" if res.ok else res.message),
+            "spoken_te": f"{te_period} {h12}:{m:02d} గంటలకు అలారం సెట్ చేశాను.{date_note_te}",
         }
 
     def open_camera_and_capture(self, take_photo: bool, serial: str) -> dict[str, Any]:
@@ -1065,6 +1080,17 @@ def parse_daily_life_intent(raw_text: str, normalized_text: str) -> dict[str, An
         return {"intent": "YOUTUBE_CONTROL", "entities": {"action": "pause"}, "confidence": 0.94}
     if re.search(r"(?:resume\s+(?:the\s+)?(?:video|youtube|song)|continue\s+video|వీడియో\s*మళ్ళీ\s*ప్లే)", raw_low):
         return {"intent": "YOUTUBE_CONTROL", "entities": {"action": "resume"}, "confidence": 0.94}
+    yt_open_search_m = re.search(
+        r"(?:youtube\s+(?:open\s+chesi|open\s+chey(?:yi)?(?:\s+and)?|lo)\s+)(?P<q>.+?)\s+(?:ani\s+)?(?:vetuku|vethuku|search(?:\s+chey(?:yi)?)?|chupinchu|చూపించు|వెతుకు)(?:\s*cheyyi|\s*chey)?[?.!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if yt_open_search_m:
+        q = yt_open_search_m.group("q").strip(" ,.?!-\"'")
+        q = re.sub(r"^(?:akkada|అక్కడ)\s+", "", q, flags=re.IGNORECASE).strip()
+        if q:
+            is_search_only = bool(re.search(r"\b(?:vetuku|vethuku|search|chupinchu)\b|వెతుకు|చూపించు", raw_low))
+            return {"intent": "YOUTUBE_CONTROL", "entities": {"action": "play_search", "query": q, "autoplay": not is_search_only}, "confidence": 0.93}
     yt_play_m = (
         re.search(r"^(?:youtube\s+lo\s+|యూట్యూబ్‌లో\s+)(?P<q>.+?)\s+(?:play|pettu|chupinchu|search|పాట|వీడియో|పెట్టు|చూపించు)(?:\s+cheyyi)?$", raw, re.IGNORECASE)
         or re.search(r"^play\s+(?P<q2>.+?)\s+(?:on\s+youtube|videos?|songs?)$", raw, re.IGNORECASE)
@@ -1118,18 +1144,38 @@ def parse_daily_life_intent(raw_text: str, normalized_text: str) -> dict[str, An
         direction = "down" if any(w in raw_low for w in ("decrease", "lower", "low", "reduce", "down", "తగ్గించు", "తక్కువ", "kam")) else "up"
         return {"intent": "SET_BRIGHTNESS", "entities": {"direction": direction, "level_pct": int(pct_m.group(1)) if pct_m else None}, "confidence": 0.92}
     if re.search(r"(?:\balarm\b|అలారం)", raw_low):
-        tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", raw_low)
+        # Match explicit meridiem even with Tenglish postpositions like "7 PMki" or "6:30amlo" first,
+        # never letting date ordinals like "January 7th" steal the hour.
+        date_m = re.search(
+            r"\b((?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(?:st|nd|rd|th)?|\d{1,2}(?:st|nd|rd|th)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)|tomorrow|రేపు)\b",
+            raw_low,
+            re.IGNORECASE,
+        )
+        req_date = date_m.group(1) if date_m else ""
+        tm = (
+            re.search(r"(?<!\d)(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?=(?:ki|ku|ko|lo|to|nu|ni)?(?:\b|\W|$))", raw_low)
+            or re.search(r"(?<!\d)(\d{1,2}):(\d{2})\b", raw_low)
+            or re.search(r"(?<!\d)(\d{1,2})\s*(?:గంటల|gantala|gantalaku|gantalu|o'?clock|baje)", raw_low)
+            or re.search(r"\b(\d{1,2})(?!(?:st|nd|rd|th)\b)(?::(\d{2}))?\b", raw_low)
+        )
         if tm:
             hr = int(tm.group(1))
-            mn = int(tm.group(2) or 0)
-            ampm = (tm.group(3) or "").lower()
+            mn = int(tm.group(2) or 0) if len(tm.groups()) >= 2 else 0
+            ampm = re.sub(r"\.", "", (tm.group(3) or "") if len(tm.groups()) >= 3 else "").lower()
             if ampm == "pm" and hr < 12:
                 hr += 12
             elif ampm == "am" and hr == 12:
                 hr = 0
-            elif not ampm and any(k in raw for k in ("సాయంత్రం", "రాత్రి", "evening", "night")) and hr < 12:
+            elif not ampm and any(
+                k in raw_low
+                for k in (
+                    "సాయంత్రం", "రాత్రి", "మధ్యాహ్నం", "sayantram", "sayanthram",
+                    "ratri", "rathtri", "madhyahnam", "shaam", "sham", "raat",
+                    "evening", "night", "afternoon", "p.m.", "pm",
+                )
+            ) and hr < 12:
                 hr += 12
-            return {"intent": "SET_ALARM", "entities": {"hour": hr, "minute": mn, "label": "Dhwani Alarm"}, "confidence": 0.93}
+            return {"intent": "SET_ALARM", "entities": {"hour": hr, "minute": mn, "label": "Dhwani Alarm", "requested_date": req_date}, "confidence": 0.93}
     if re.search(r"(?:take\s+(?:a\s+)?photo|click\s+(?:a\s+)?photo|ఫోటో\s*తీయి|ఫోటో\s*తీయండి)", raw_low):
         return {"intent": "CAMERA_CAPTURE", "entities": {"take_photo": True}, "confidence": 0.93}
 
@@ -1155,8 +1201,9 @@ def parse_daily_life_intent(raw_text: str, normalized_text: str) -> dict[str, An
                 "confirmation_prompt": f"Confirm placing phone call to {tgt.title()}?",
             }
 
-    wa_nat_m = re.match(
-        r"^(?P<tgt>[A-Za-z\u0C00-\u0C7F0-9_]{2,25})\s*(?:కి|కు|గారికి|ki|ku)\s*(?:whatsapp\s*(?:lo|లో)\s+|వాట్సాప్‌?\s*లో\s+)?(?P<msg>.+?)\s*(?:అని\s*(?:చెప్పు|పంపు|మెసేజ్\s*పంపు)|ani\s*(?:cheppu|pampu|pettu))$",
+    wa_nat_m = re.search(
+        r"(?:(?:(?:okasari|ఒకసారి)\s+)?whatsapp\s+open\s+(?:chey|cheyyi|chesi|చేయి|చేసి)[\s,.]*(?:whatsapp\s+open\s+chesi[\s,.]*)?(?:akkada|అక్కడ)?\s*|(?:^|(?:okasari|ఒకసారి)\s+))"
+        r"(?P<tgt>[A-Za-z\u0C00-\u0C7F0-9_]{2,25})\s*(?:ane\s+contact\s+|అనే\s+కాంటాక్ట్\s+)?(?:కి|కు|గారికి|ki|ku)\s*(?:whatsapp\s*(?:lo|లో|dwara|ద్వారా)?\s+|వాట్సాప్‌?\s*(?:లో|ద్వారా)?\s+)?(?P<msg>.+?)\s*(?:అని\s*(?:చెప్పు|పంపు|మెసేజ్\s*(?:పంపు|పెట్టు))|ani\s*(?:message\s+)?(?:cheppu|pampu|pettu))[?.!]*$",
         raw,
         re.IGNORECASE,
     )

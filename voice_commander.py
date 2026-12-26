@@ -93,9 +93,7 @@ try:
 except ImportError:
     pass
 
-from gnani_bridge import (
-    GNANI_API_KEY,
-    KEY_ID_HEADER,
+from dhwani.voice_provider import (
     PAN_INDIAN_LANGUAGES,
     get_last_stt_latency_ms,
     get_last_tts_latency_ms,
@@ -105,6 +103,7 @@ from gnani_bridge import (
     synthesize_speech,
     transcribe_audio as gnani_transcribe,
 )
+from gnani_bridge import GNANI_API_KEY, KEY_ID_HEADER
 
 ACTIVE_VOICE = os.getenv("ACTIVE_VOICE", "Lakshmi")
 

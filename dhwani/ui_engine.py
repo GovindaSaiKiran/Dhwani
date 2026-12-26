@@ -488,9 +488,9 @@ class GenericUIEngine:
                     best = max(best, 1.0)
                 elif q in c:
                     best = max(best, 0.88 + 0.08 * (len(q) / max(1, len(c))))
-                else:
+                elif len(q) >= 3 and len(c) >= 3:
                     sim = difflib.SequenceMatcher(None, q, c).ratio()
-                    if sim >= 0.72:
+                    if sim >= 0.85:
                         best = max(best, sim * 0.85)
             if best > 0.0:
                 # Slight boost for clickable interactive elements

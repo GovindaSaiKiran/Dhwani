@@ -67,6 +67,12 @@ SUPPORTED_INTENTS = {
     "SET_ALARM",
     "CAMERA_CAPTURE",
     "REPEAT_LAST_RESPONSE",
+    "READ_SCREEN",
+    "PERMISSION_ACTION",
+    "TAP_CONTROL",
+    "GRANT_APP_PERMISSIONS",
+    "CLEAR_BACKGROUND_APPS",
+    "READ_NOTIFICATIONS",
     "COMPLEX_TASK",
     "CLARIFY",
     "UNSUPPORTED",
@@ -380,6 +386,88 @@ def extract_intent(
     if lower == "scroll up":
         return _build("SCROLL_UP", confidence=0.95)
 
+    # 3a. Close / Clear All Background or Recent Apps
+    if re.search(
+        r"(?:(?:close|clear|remove|kill)\s+(?:all\s+)?(?:background|recent)?\s*apps|"
+        r"(?:all\s+)?(?:background\s*)?apps?\s*(?:anni|all)?\s*(?:close|clear|remove|kill)|"
+        r"apps?\s*(?:anni|అన్నీ)\s*(?:close|clear|remove|kill|క్లోజ్|క్లియర్)|"
+        r"బ్యాక్‌?గ్రౌండ్\s*యాప్స్?\s*అన్నీ\s*(?:క్లోజ్|క్లియర్|మూసివేయి)|"
+        r"सभी\s*बैकग्राउंड\s*ऐप्स\s*बंद\s*करो)",
+        raw_text.strip(),
+        re.IGNORECASE,
+    ):
+        return _build("CLEAR_BACKGROUND_APPS", confidence=0.94)
+
+    # 3b. Read Recent Notifications (with OTP safety redaction downstream)
+    if re.search(
+        r"(?:(?:read|check|show|tell|what(?:'s| are)?(?:\s+my)?)\s+(?:(?:new|recent|latest|my|the|all)\s+)*notifications?|"
+        r"notifications?\s*(?:chaduvu|chadu|cheppu|padho|batao|emochayo|check\s+chey)|"
+        r"నోటిఫికేషన్(?:స్|లు)?\s*(?:చదువు|చెప్పు|ఏమొచ్చాయి|చూడు)|"
+        r"नोटिफिकेशन(?:्स)?\s*(?:पढ़ो|बताओ|सुनाओ|दिखाओ))",
+        raw_text.strip(),
+        re.IGNORECASE,
+    ):
+        return _build("READ_NOTIFICATIONS", confidence=0.94)
+
+    # 3b. Voice-first Accessibility: Read Screen, Live Permission Dialogs, Runtime Permission Grant, and Tap Any Control
+    if re.search(
+        r"^(?:please\s+)?(?:read\s+(?:the\s+|my\s+)?screen|what(?:'s|\s+is)\s+on\s+(?:the\s+|my\s+)?screen|"
+        r"describe\s+(?:the\s+|my\s+)?screen|screen\s+(?:read|lo\s+em\s+undi|lo\s+enti)|"
+        r"నా\s*స్క్రీన్\s*లో\s*ఏముంది|స్క్రీన్\s*చదువు|स्क्रीन\s*पढ़ो|स्क्रीन\s*पर\s*क्या\s*है|என்\s*திரையில்\s*என்ன\s*இருக்கு)[?.!]*$",
+        raw_text.strip(),
+        re.IGNORECASE,
+    ):
+        return _build("READ_SCREEN", entities={"lang": detection.primary_language}, confidence=0.95)
+
+    _perm_m = re.match(
+        r"^(?:please\s+)?(?P<pchoice>"
+        r"allow\s+while\s+using(?:\s+the)?\s+app|while\s+using(?:\s+the)?\s+app|"
+        r"allow\s+all\s+the\s+time|always\s+allow|"
+        r"allow\s+only\s+this\s+time|only\s+this\s+time|allow\s+once|"
+        r"don'?t\s+allow|do\s+not\s+allow|deny(?:\s+permission)?|"
+        r"allow(?:\s+permission|\s+it)?|grant\s+permission|"
+        r"అనుమతి\s*ఇవ్వు|అలౌ\s*చేయి|అలౌ\s*చెయ్యి|ఈసారి\s*మాత్రమే|వద్దు\s*అలౌ\s*చేయకు|"
+        r"अनुमति\s*दो|अलाऊ\s*करो|केवल\s*इस\s*बार|अस्वीकार\s*करो"
+        r")[?.!]*$",
+        raw_text.strip(),
+        re.IGNORECASE,
+    )
+    if _perm_m:
+        choice_raw = _perm_m.group("pchoice").strip().lower()
+        if any(k in choice_raw for k in ("don't allow", "dont allow", "do not allow", "deny", "వద్దు", "अस्वीकार")):
+            perm_action = "deny"
+        elif any(k in choice_raw for k in ("only this time", "once", "ఈసారి మాత్రమే", "केवल इस बार")):
+            perm_action = "only_this_time"
+        elif any(k in choice_raw for k in ("all the time", "always")):
+            perm_action = "allow_always"
+        elif any(k in choice_raw for k in ("while using",)):
+            perm_action = "while_using"
+        else:
+            perm_action = "allow"
+        return _build("PERMISSION_ACTION", entities={"choice": perm_action, "raw_choice": choice_raw}, confidence=0.95)
+
+    _grant_m = (
+        re.match(r"^(?:grant|allow|give)\s+(?:all\s+)?permissions?\s+(?:for|to)\s+(?P<app>.+?)[?.!]*$", clean, re.IGNORECASE)
+        or re.match(r"^(?P<app2>.+?)\s+permissions?\s+(?:allow|grant)(?:\s+cheyyi|\s+karo)?[?.!]*$", clean, re.IGNORECASE)
+    )
+    if _grant_m:
+        app_q = (_grant_m.groupdict().get("app") or _grant_m.groupdict().get("app2") or "").strip()
+        if app_q:
+            return _build("GRANT_APP_PERMISSIONS", entities={"app_query": app_q}, confidence=0.92)
+
+    _tap_m = re.match(
+        r"^(?:please\s+)?(?:tap|click|press|select)\s+(?:on\s+)?(?:the\s+)?(?P<target>.+?)(?:\s+button)?[?.!]*$",
+        clean,
+        re.IGNORECASE,
+    )
+    if _tap_m and not _is_multi_step_command(clean):
+        tgt = _tap_m.group("target").strip()
+        if tgt and tgt.lower() not in {"here", "there"}:
+            return _build("TAP_CONTROL", entities={"target": tgt}, confidence=0.90)
+
+    if lower in {"continue", "next", "skip", "skip ad", "got it", "accept", "dismiss", "close popup"}:
+        return _build("TAP_CONTROL", entities={"target": lower}, confidence=0.90)
+
     # 4. Call contact
     call_m = re.match(r"^(?:call|dial|make\s+a\s+call\s+to)\s+(?P<target>.+)$", clean, re.IGNORECASE)
     if call_m and not _is_multi_step_command(clean):
@@ -497,6 +585,19 @@ def extract_intent(
                 "action": "play_search",
                 "query": sem.entities.get("query", ""),
                 "autoplay": bool(sem.entities.get("autoplay", True)),
+                "sub_tasks": sem.sub_tasks,
+                "request_understanding": sem.to_dict(),
+            },
+            confidence=sem.confidence,
+            route="FAST_PATH",
+        )
+
+    if sem.suggested_intent in {"SEARCH_FLIPKART", "SEARCH_AMAZON"} and sem.confidence >= 0.85:
+        return _build(
+            sem.suggested_intent,
+            entities={
+                "query": sem.entities.get("query", ""),
+                "site": sem.entities.get("site", ""),
                 "sub_tasks": sem.sub_tasks,
                 "request_understanding": sem.to_dict(),
             },

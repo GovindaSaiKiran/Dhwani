@@ -545,26 +545,91 @@ def understand_request(
             confidence=0.95 if (orig_sp and dest_sp) else 0.86,
         ).validate()
 
-    # 7. Compound YouTube Play ("YouTube open chesi devotional songs play cheyyi")
+    # 7. Compound YouTube Search / Play ("YouTube open chesi devotional songs play cheyyi" / "Naa phonelo YouTube open chesi best smartphone under 20000 ani vetuku")
     has_yt = any("youtube" in (m["display_name"] + m["package_name"]).lower() for m in app_mentions) or ("youtube" in raw.lower() or "యూట్యూబ్" in raw)
     if has_yt and re.search(r"(?:chesi|చేసి|and|then)", raw, re.IGNORECASE):
-        q_yt = re.sub(r"__APP_\d+__", " ", masked_text)
-        q_yt = re.sub(r"(?:\byoutube\b|యూట్యూబ్‌లో?|open|chesi|చేసి|and|then|play|search|pettu|chupinchu|cheyyi|cheyi|చేయి|చెయ్యి|పెట్టు|పాటలు)", " ", q_yt, flags=re.IGNORECASE)
-        q_yt = re.sub(r"\s+", " ", q_yt).strip(" ,.?!-")
+        # Prefer the post-connector clause after "YouTube open chesi / and / then" so phone/opening prefixes don't leak into query
+        m_after = re.search(r"(?:\byoutube\b|__APP_\d+__|యూట్యూబ్‌లో?)\s*(?:open|launch|kholo?|తెరువు)?\s*(?:chesi|చేసి|and|then)\s+(?P<rest>.+)$", masked_text, re.IGNORECASE)
+        q_yt = m_after.group("rest") if m_after else re.sub(r"__APP_\d+__", " ", masked_text)
+        q_yt = re.sub(
+            r"(?:\byoutube\b|__APP_\d+__|యూట్యూబ్‌లో?|naa\s+phonelo|na\s+phone[\-\s]*lo|in\s+my\s+phone|"
+            r"open|chesi|చేసి|and|then|play|search|vetuku|vethuku|vetaku|వెతుకు|వెతకండి|chupinchu|చూపించు|"
+            r"pettu|పెట్టు|cheyyi|cheyi|చేయి|చెయ్యి|పాటలు|\bani\b|అని|\bgurinchi\b|గురించి|\bfor\b)",
+            " ",
+            q_yt,
+            flags=re.IGNORECASE,
+        )
+        q_yt = re.sub(r"\s+", " ", q_yt).strip(" ,.?!-\"'")
+        wants_autoplay = bool(re.search(r"\b(?:play|pettu|vinipinchu|పెట్టు|ప్లే|చలావో)\b", raw, re.IGNORECASE)) and not bool(
+            re.search(r"\b(?:vetuku|vethuku|vetaku|వెతుకు|వెతకండి|search)\b", raw, re.IGNORECASE)
+        )
         if q_yt:
             return RequestUnderstanding(
-                user_goal="play_media",
+                user_goal="play_media" if wants_autoplay else "search_media",
                 domain="media",
-                operation="play",
+                operation="play" if wants_autoplay else "search",
                 target_application="YouTube",
                 target_package="com.google.android.youtube",
-                entities={"query": q_yt, "autoplay": True},
+                entities={"query": q_yt, "autoplay": wants_autoplay},
                 sub_tasks=[
                     {"step": 1, "action": "OPEN_APP", "target_application": "YouTube"},
-                    {"step": 2, "action": "YOUTUBE_PLAY_SEARCH", "query": q_yt},
+                    {"step": 2, "action": "YOUTUBE_PLAY_SEARCH" if wants_autoplay else "YOUTUBE_SEARCH", "query": q_yt},
                 ],
-                expected_outcome="youtube_video_playing_verified",
+                expected_outcome="youtube_video_playing_verified" if wants_autoplay else "youtube_search_results_opened",
                 suggested_intent="YOUTUBE_CONTROL",
+                confidence=0.94,
+            ).validate()
+
+    # 7b. Compound E-Commerce Search ("Naa phonelo Flipkart open chesi 15000 lopu oka manchi sofa choosi pettava")
+    ecom_site = None
+    if any("flipkart" in (m["display_name"] + m["package_name"]).lower() for m in app_mentions) or "flipkart" in raw.lower() or "ఫ్లిప్‌కార్ట్" in raw or "ఫ్లిప్కార్ట్" in raw:
+        ecom_site = "flipkart"
+    elif any("amazon" in (m["display_name"] + m["package_name"]).lower() for m in app_mentions) or "amazon" in raw.lower() or "అమెజాన్" in raw:
+        ecom_site = "amazon"
+
+    if ecom_site and (
+        re.search(r"(?:\b(?:flipkart|amazon)\b|ఫ్లిప్‌?కార్ట్|అమెజాన్)\s*(?:open|launch|kholo?|తెరువు)?\s*(?:chesi|చేసి|and|then|lo\b|లో)", raw, re.IGNORECASE)
+        or re.search(r"(?:\b(?:flipkart|amazon)\b|ఫ్లిప్‌?కార్ట్|అమెజాన్).+?(?:under|lopu|లోపు|ke\s+andar|search|vetuku|choosi|chupinchu)", raw, re.IGNORECASE)
+    ):
+        m_after_ec = re.search(
+            r"(?:\b(?:flipkart|amazon)\b|__APP_\d+__|ఫ్లిప్‌?కార్ట్|అమెజాన్)\s*(?:open|launch|kholo?|తెరువు)?\s*(?:chesi|చేసి|and|then|lo\b|లో)?\s*(?P<rest>.+)$",
+            masked_text,
+            re.IGNORECASE,
+        )
+        q_ec = m_after_ec.group("rest") if m_after_ec else re.sub(r"__APP_\d+__", " ", masked_text)
+        # Convert Telugu/Hindi budget markers ("15000 lopu" / "15000 ke andar") -> "under 15000"
+        q_ec = re.sub(r"\b(\d{3,6})\s*(?:lopu|లోపు|ke\s+andar|ke\s+niche|below)\b", r"under \1", q_ec, flags=re.IGNORECASE)
+        q_ec = re.sub(
+            r"(?:\b(?:flipkart|amazon)\b|__APP_\d+__|ఫ్లిప్‌?కార్ట్|అమెజాన్|naa\s+phonelo|na\s+phone[\-\s]*lo|okasari|"
+            r"open|chesi|చేసి|and|then|oka|manchi|good|best|search|vetuku|vethuku|చూసి|పెట్టవా|choosi|chusi|"
+            r"pettava|pettu|chupinchu|cheyava|cheyyava|cheyagalava|cheyyi|cheyi|చేయి|చెయ్యి|కొను|తీసుకో|kholo|\bani\b|అని)",
+            " ",
+            q_ec,
+            flags=re.IGNORECASE,
+        )
+        # Keep 'under <price>' AFTER the product noun for crisp search results ("under 15000 sofa" -> "sofa under 15000")
+        q_ec = re.sub(r"[?.!,]+", " ", q_ec)
+        m_under = re.search(r"\b(under\s+\d{3,6})\b", q_ec, re.IGNORECASE)
+        if m_under:
+            under_part = m_under.group(1)
+            prod_part = re.sub(r"\bunder\s+\d{3,6}\b", " ", q_ec, flags=re.IGNORECASE)
+            q_ec = f"{prod_part} {under_part}"
+        q_ec = re.sub(r"\s+", " ", q_ec).strip(" ,.?!-\"'")
+        if q_ec and len(q_ec) >= 2:
+            s_intent = "SEARCH_FLIPKART" if ecom_site == "flipkart" else "SEARCH_AMAZON"
+            return RequestUnderstanding(
+                user_goal="search_shopping",
+                domain="shopping",
+                operation="search",
+                target_application=ecom_site.title(),
+                target_package="com.flipkart.android" if ecom_site == "flipkart" else "in.amazon.mShop.android.shopping",
+                entities={"query": q_ec, "site": ecom_site},
+                sub_tasks=[
+                    {"step": 1, "action": "OPEN_APP", "target_application": ecom_site.title()},
+                    {"step": 2, "action": s_intent, "query": q_ec},
+                ],
+                expected_outcome="shopping_search_results_readback",
+                suggested_intent=s_intent,
                 confidence=0.94,
             ).validate()
 

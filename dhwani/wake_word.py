@@ -27,10 +27,24 @@ _INDIC_WAKE_VARIANTS: dict[str, list[str]] = {
         "મ્યાઉં", "મ્યાવ",
         "ਮਿਆਊਂ", "ਮਿਆਊ",
     ],
+    "chinna": [
+        "chinna", "china", "chinnu", "cheena", "chenna",
+        "చిన్న", "చిన్నా", "చిన్ను",
+        "चिन्ना", "चिन्न", "चिन्नू",
+        "சின்னா", "சின்ன",
+        "ಚಿನ್ನಾ", "ಚಿನ್ನ",
+        "ചിന്ന",
+        "চিন্না",
+        "ચિન્ના",
+        "ਚਿੰਨਾ",
+    ],
 }
 
 _ACOUSTIC_PHONETIC_COUSINS: dict[str, list[str]] = {
-    "meow": ["meow"],
+    "meow": ["meow", "mew"],
+    "chinna": [
+        "chinna", "china", "chinnu", "cheena", "chenna",
+    ],
 }
 
 # Common conversational & phonetic-neighbor distractors in Vosk English-India lexicon
@@ -159,7 +173,7 @@ class LocalWakeWordSpotter:
 
         # Threshold tuned by sensitivity: sensitivity=0.65 -> min_conf=0.58; higher sens -> lower threshold
         self.min_confidence = max(0.35, min(0.92, 0.94 - 0.55 * self.sensitivity))
-        self.min_rms = max(35.0, 120.0 - 90.0 * self.sensitivity)
+        self.min_rms = max(20.0, 75.0 - 55.0 * self.sensitivity)
 
         self._model = None
         self._recognizer = None
@@ -167,6 +181,10 @@ class LocalWakeWordSpotter:
         self._partial_hits = 0
         self._speech_chunk_streak = 0
         self._quiet_after_speech = 0
+        self._bg_rms = self.min_rms
+        self._cal_rms: list[float] = []
+        self._bg_calibrated = False
+        self._prev_rms = 0.0
         self._last_trigger_mono = 0.0
         self._lock = threading.Lock()
 
@@ -249,12 +267,31 @@ class LocalWakeWordSpotter:
         rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
 
         with self._lock:
-            if rms < self.min_rms:
+            # Initial 3-chunk ambient floor calibration so Bluetooth/room hiss (e.g. 115 RMS) doesn't lock speech open
+            if not self._bg_calibrated and rms > 0.0:
+                if rms < max(self.min_rms * 4.0, 260.0):
+                    self._cal_rms.append(rms)
+                    if len(self._cal_rms) >= 3:
+                        self._bg_rms = float(np.median(self._cal_rms))
+                        self._bg_calibrated = True
+                else:
+                    self._bg_calibrated = True
+
+            # Update background EMA on steady low-level room/Bluetooth AGC noise (even after initial warmup!)
+            is_steady_noise = rms > 0.0 and rms < 280.0 and (self._prev_rms == 0.0 or abs(rms - self._prev_rms) < 85.0)
+            self._prev_rms = rms
+            if (rms > 0.0 and rms < max(self.min_rms * 2.5, self._bg_rms * 1.55 + 20.0, 220.0) and self._speech_chunk_streak < 8) or (
+                is_steady_noise and self._partial_hits == 0
+            ):
+                self._bg_rms = 0.85 * self._bg_rms + 0.15 * rms
+
+            quiet_gate = max(self.min_rms, self._bg_rms * 1.65 + 25.0)
+            if rms < quiet_gate:
                 if self._speech_chunk_streak > 0:
                     self._quiet_after_speech += 1
-                    # Feed quiet tail into recognizer and auto-flush after ~400ms silence
+                    # Feed quiet tail into recognizer and auto-flush after ~300ms silence
                     self._recognizer.AcceptWaveform(arr.tobytes())
-                    if self._quiet_after_speech >= 4:
+                    if self._quiet_after_speech >= 3:
                         ev = self._flush_unlocked(cooldown_s=cooldown_s)
                         if ev is not None:
                             return ev
@@ -264,6 +301,12 @@ class LocalWakeWordSpotter:
 
             self._speech_chunk_streak += 1
             self._quiet_after_speech = 0
+            # Prevent perpetual buffer growth under noisy mics: flush every ~3.5s if no trigger yet
+            if self._speech_chunk_streak >= 35:
+                ev = self._flush_unlocked(cooldown_s=cooldown_s)
+                if ev is not None:
+                    return ev
+                self._speech_chunk_streak = 0
 
             raw_bytes = arr.tobytes()
             is_final = bool(self._recognizer.AcceptWaveform(raw_bytes))
@@ -286,8 +329,11 @@ class LocalWakeWordSpotter:
                 words_meta = payload.get("result") or []
                 confs = [float(w.get("conf", 1.0)) for w in words_meta if str(w.get("word", "")).lower() != "[unk]"]
                 eff_conf = max(confs) if confs else 0.78
-                if eff_conf < self.min_confidence:
+                req_conf = min(self.min_confidence, 0.45) if any(p in txt for p in ("hey ", "ok ", "okay ")) else self.min_confidence
+                if eff_conf < req_conf:
                     return None
+
+                print(f"[WakeWord] Detected '{txt}' (conf={eff_conf:.2f}, target={self.wake_word})")
 
                 self._last_trigger_mono = time.monotonic()
                 if hasattr(self._recognizer, "Reset"):
@@ -314,7 +360,9 @@ class LocalWakeWordSpotter:
                 cousins = set(_ACOUSTIC_PHONETIC_COUSINS.get(self.wake_word, [self.wake_word]))
                 if has_p_wake or (p_tokens and p_tokens[0] in cousins):
                     self._partial_hits += 1
-                    if self._partial_hits >= 2:
+                    has_voc_prefix = p_clean_toks[0] in {"hey", "ok", "okay"} and len(p_clean_toks) >= 2
+                    if self._partial_hits >= (1 if has_voc_prefix else 2):
+                        print(f"[WakeWord] Partial hit '{p_clean}' (target={self.wake_word})")
                         self._last_trigger_mono = time.monotonic()
                         self._partial_hits = 0
                         if hasattr(self._recognizer, "Reset"):
