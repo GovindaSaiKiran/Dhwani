@@ -1,12 +1,9 @@
-"""Provider-agnostic voice router selecting Sarvam AI (preferred) or Gnani AI."""
+"""Sarvam AI voice provider interface for Dhwani (Saaras v4 STT & Bulbul v3 TTS)."""
 
 from __future__ import annotations
 
-import os
-
-import gnani_bridge
 import sarvam_bridge
-from gnani_bridge import (
+from sarvam_bridge import (
     PAN_INDIAN_LANGUAGES,
     STTResult,
     TTSResult,
@@ -17,69 +14,31 @@ from gnani_bridge import (
 
 
 def get_active_provider(override: str | None = None) -> str:
-    """Resolve active STT/TTS provider: 'sarvam' or 'gnani'.
-
-    Priority:
-      1. Explicit `override` argument (`sarvam` / `gnani`).
-      2. Env `DHWANI_VOICE_PROVIDER` (`sarvam` / `gnani` / `auto`).
-      3. In `auto` mode: prefer `sarvam` if `SARVAM_API_KEY` is configured,
-         else `gnani` if `GNANI_API_KEY` is configured, else `sarvam`.
-    """
-    choice = (override or os.getenv("DHWANI_VOICE_PROVIDER") or "auto").strip().lower()
-    if choice == "sarvam":
-        return "sarvam"
-    if choice == "gnani":
-        return "gnani"
-    if sarvam_bridge.get_api_key():
-        return "sarvam"
-    if (os.getenv("GNANI_API_KEY") or "").strip():
-        return "gnani"
+    """Return the active STT/TTS provider ('sarvam')."""
     return "sarvam"
 
 
 def _get_module(provider: str | None = None):
-    return sarvam_bridge if get_active_provider(provider) == "sarvam" else gnani_bridge
+    return sarvam_bridge
 
 
 def get_provider_status() -> dict[str, object]:
-    """Return structured status metadata for WebUI/health diagnostics."""
-    active = get_active_provider()
+    """Return structured Sarvam AI status metadata for WebUI/health diagnostics."""
     sarvam_ready = bool(sarvam_bridge.get_api_key())
-    gnani_ready = bool((os.getenv("GNANI_API_KEY") or "").strip())
-    if active == "sarvam":
-        return {
-            "provider": "sarvam",
-            "label": "Sarvam AI",
-            "stt_model": sarvam_bridge.get_stt_model(),
-            "stt_mode": sarvam_bridge.get_stt_mode(),
-            "tts_model": sarvam_bridge.get_tts_model(),
-            "default_voice": sarvam_bridge.resolve_speaker(None),
-            "configured": sarvam_ready,
-            "sarvam_configured": sarvam_ready,
-            "gnani_configured": gnani_ready,
-        }
     return {
-        "provider": "gnani",
-        "label": "Gnani AI",
-        "stt_model": gnani_bridge.STT_MODEL,
-        "stt_mode": "transcribe",
-        "tts_model": gnani_bridge.TTS_MODEL,
-        "default_voice": "Lakshmi",
-        "configured": gnani_ready,
+        "provider": "sarvam",
+        "label": "Sarvam AI",
+        "stt_model": sarvam_bridge.get_stt_model(),
+        "stt_mode": sarvam_bridge.get_stt_mode(),
+        "tts_model": sarvam_bridge.get_tts_model(),
+        "default_voice": sarvam_bridge.resolve_speaker(None),
+        "configured": sarvam_ready,
         "sarvam_configured": sarvam_ready,
-        "gnani_configured": gnani_ready,
     }
 
 
 def get_available_voices(provider: str | None = None) -> list[dict[str, str]]:
-    if get_active_provider(provider) == "sarvam":
-        return list(sarvam_bridge.SARVAM_VOICES)
-    return [
-        {"id": "Lakshmi", "label": "Lakshmi", "style": "Universal", "gender": "F", "desc": "Warm & Universal Female Voice (Timbre v3.0)"},
-        {"id": "Shivani", "label": "Shivani", "style": "Expressive", "gender": "F", "desc": "Expressive Modern Female Voice (Timbre v3.0)"},
-        {"id": "Avinash", "label": "Avinash", "style": "Deep Male", "gender": "M", "desc": "Clear & Confident Male Voice (Timbre v3.0)"},
-        {"id": "Nalini", "label": "Nalini", "style": "Soft", "gender": "F", "desc": "Soft Female Voice (Timbre v3.0)"},
-    ]
+    return list(sarvam_bridge.SARVAM_VOICES)
 
 
 def transcribe_audio_detailed(

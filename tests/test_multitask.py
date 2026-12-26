@@ -4,7 +4,7 @@ import subprocess
 import sys
 import time
 
-import gnani_bridge as gb
+import sarvam_bridge as gb
 import web_ui
 from dhwani.adb_service import ADBService
 from dhwani.artemis_runner import ArtemisResult, ArtemisRunner

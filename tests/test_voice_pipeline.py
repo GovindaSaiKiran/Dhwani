@@ -4,7 +4,7 @@ import subprocess
 import pytest
 import requests
 
-import gnani_bridge as gb
+import sarvam_bridge as gb
 import web_ui
 from dhwani.acknowledgements import ACKNOWLEDGEMENTS, format_acknowledgement
 from dhwani.adb_service import ADBService
@@ -87,8 +87,10 @@ def test_gnani_stt_and_tts_error_distinction(tmp_path, monkeypatch):
     t_err = gb.synthesize_speech_detailed("Hello", output_path=str(tmp_path / "o.wav"), lang="hi-IN", http_post=lambda *a, **kw: FakeResp(503))
     assert not t_err.ok and t_err.status == "http_error"
 
-    # 7. TTS success
-    t_ok = gb.synthesize_speech_detailed("Hello", output_path=str(tmp_path / "o.wav"), lang="ml-IN", http_post=lambda *a, **kw: FakeResp(200, content=b"RIFF" + b"\x01" * 500))
+    # 7. TTS success (Sarvam JSON base64 audio payload)
+    import base64
+    b64_wav = base64.b64encode(b"RIFF" + b"\x01" * 500).decode("ascii")
+    t_ok = gb.synthesize_speech_detailed("Hello", output_path=str(tmp_path / "o.wav"), lang="ml-IN", http_post=lambda *a, **kw: FakeResp(200, {"audios": [b64_wav]}))
     assert t_ok.ok and t_ok.status == "synthesized" and t_ok.language_code == "ml-IN"
 
 

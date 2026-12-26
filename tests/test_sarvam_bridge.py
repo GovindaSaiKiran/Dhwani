@@ -167,11 +167,10 @@ def test_sarvam_tts_base64_multichunk_and_fallback(tmp_path, monkeypatch):
 def test_voice_provider_selection_and_webui_endpoint(monkeypatch):
     monkeypatch.delenv("DHWANI_VOICE_PROVIDER", raising=False)
     monkeypatch.setenv("SARVAM_API_KEY", "sk_s")
-    monkeypatch.setenv("GNANI_API_KEY", "sk_g")
     assert vp.get_active_provider() == "sarvam"
 
     monkeypatch.delenv("SARVAM_API_KEY", raising=False)
-    assert vp.get_active_provider() == "gnani"
+    assert vp.get_active_provider() == "sarvam"
 
     monkeypatch.setenv("DHWANI_VOICE_PROVIDER", "sarvam")
     assert vp.get_active_provider() == "sarvam"

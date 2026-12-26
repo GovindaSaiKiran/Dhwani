@@ -21,12 +21,13 @@ Integrates:
   Supports 11 Indian languages + Indian English with 37 named speakers.
 
 Preserves the exact interface & dataclasses (`STTResult`, `TTSResult`) used by
-`gnani_bridge.py` and `dhwani.voice_session.VoiceSessionManager`.
+`dhwani.voice_provider` and `dhwani.voice_session.VoiceSessionManager`.
 """
 
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import io
 import os
 from pathlib import Path
@@ -36,16 +37,201 @@ import wave
 
 import requests
 from requests.adapters import HTTPAdapter
+import sounddevice as sd
+import soundfile as sf
 
-from gnani_bridge import (
-    LANGUAGE_ALIASES,
-    PAN_INDIAN_LANGUAGES,
-    STTResult,
-    TTSResult,
-    is_supported_language,
-    play_audio_file,
-    resolve_language,
-)
+_PLAYBACK_LOCK = threading.Lock()
+
+# ==============================================================================
+# Pan-Indian Language Configuration (STT & TTS)
+# ==============================================================================
+PAN_INDIAN_LANGUAGES = {
+    "en-IN": {
+        "name": "English",
+        "native": "English (India)",
+        "stt_code": "en-IN",
+        "tts_code": "en-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "te-IN": {
+        "name": "Telugu",
+        "native": "తెలుగు",
+        "stt_code": "te-IN",
+        "tts_code": "te-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "hi-IN": {
+        "name": "Hindi",
+        "native": "हिन्दी",
+        "stt_code": "hi-IN",
+        "tts_code": "hi-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "ta-IN": {
+        "name": "Tamil",
+        "native": "தமிழ்",
+        "stt_code": "ta-IN",
+        "tts_code": "ta-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "kn-IN": {
+        "name": "Kannada",
+        "native": "ಕನ್ನಡ",
+        "stt_code": "kn-IN",
+        "tts_code": "kn-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "ml-IN": {
+        "name": "Malayalam",
+        "native": "മലയാളം",
+        "stt_code": "ml-IN",
+        "tts_code": "ml-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "bn-IN": {
+        "name": "Bengali",
+        "native": "বাংলা",
+        "stt_code": "bn-IN",
+        "tts_code": "bn-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "mr-IN": {
+        "name": "Marathi",
+        "native": "मराठी",
+        "stt_code": "mr-IN",
+        "tts_code": "mr-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "gu-IN": {
+        "name": "Gujarati",
+        "native": "ગુજરાતી",
+        "stt_code": "gu-IN",
+        "tts_code": "gu-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "pa-IN": {
+        "name": "Punjabi",
+        "native": "ਪੰਜਾਬੀ",
+        "stt_code": "pa-IN",
+        "tts_code": "pa-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+    "or-IN": {
+        "name": "Odia",
+        "native": "ଓଡ଼ିଆ",
+        "stt_code": "or-IN",
+        "tts_code": "or-IN",
+        "default_voice": "priya",
+        "fallback_voices": ["simran", "aditya", "ishita", "shubh"],
+    },
+}
+
+LANGUAGE_ALIASES = {
+    "en": "en-IN", "english": "en-IN", "en-in": "en-IN", "indian english": "en-IN",
+    "te": "te-IN", "telugu": "te-IN", "te-in": "te-IN", "తెలుగు": "te-IN",
+    "ta": "ta-IN", "tamil": "ta-IN", "ta-in": "ta-IN", "தமிழ்": "ta-IN",
+    "kn": "kn-IN", "kannada": "kn-IN", "kn-in": "kn-IN", "ಕನ್ನಡ": "kn-IN",
+    "hi": "hi-IN", "hindi": "hi-IN", "hi-in": "hi-IN", "हिन्दी": "hi-IN", "हिंदी": "hi-IN",
+    "ml": "ml-IN", "malayalam": "ml-IN", "ml-in": "ml-IN", "മലയാളം": "ml-IN",
+    "bn": "bn-IN", "bengali": "bn-IN", "bangla": "bn-IN", "bn-in": "bn-IN", "বাংলা": "bn-IN",
+    "mr": "mr-IN", "marathi": "mr-IN", "mr-in": "mr-IN", "मराठी": "mr-IN",
+    "gu": "gu-IN", "gujarati": "gu-IN", "gu-in": "gu-IN", "ગુજરાતી": "gu-IN",
+    "pa": "pa-IN", "punjabi": "pa-IN", "pa-in": "pa-IN", "ਪੰਜਾਬੀ": "pa-IN",
+    "or": "or-IN", "odia": "or-IN", "oriya": "or-IN", "or-in": "or-IN", "ଓଡ଼ିଆ": "or-IN",
+}
+
+
+@dataclass
+class STTResult:
+    ok: bool
+    status: str  # recognized | empty_transcript | unconfigured | unsupported_language | audio_missing | timeout | network_error | http_error | invalid_response
+    transcript: str = ""
+    language_code: str = "en-IN"
+    latency_ms: float = 0.0
+    http_status: int | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "transcript": self.transcript,
+            "language_code": self.language_code,
+            "latency_ms": round(self.latency_ms, 1),
+            "http_status": self.http_status,
+            "error": self.error,
+        }
+
+
+@dataclass
+class TTSResult:
+    ok: bool
+    status: str  # synthesized | unconfigured | unsupported_language | timeout | network_error | http_error | empty_audio
+    audio_path: str = ""
+    language_code: str = "en-IN"
+    voice: str = "priya"
+    bytes_len: int = 0
+    latency_ms: float = 0.0
+    http_status: int | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "audio_path": self.audio_path,
+            "language_code": self.language_code,
+            "voice": self.voice,
+            "bytes_len": self.bytes_len,
+            "latency_ms": round(self.latency_ms, 1),
+            "http_status": self.http_status,
+            "error": self.error,
+        }
+
+
+def is_supported_language(lang_input: str | None) -> bool:
+    if not lang_input:
+        return False
+    cleaned = str(lang_input).strip().lower().replace("_", "-")
+    return cleaned in LANGUAGE_ALIASES or any(k.lower() == cleaned for k in PAN_INDIAN_LANGUAGES)
+
+
+def resolve_language(lang_input: str | None) -> str:
+    """Resolve arbitrary language name or abbreviation into a canonical language code."""
+    if not lang_input or str(lang_input).strip().lower() == "auto":
+        return "en-IN"
+    cleaned = str(lang_input).strip().lower()
+    return LANGUAGE_ALIASES.get(cleaned, LANGUAGE_ALIASES.get(cleaned.replace("_", "-"), "en-IN"))
+
+
+def play_audio_file(audio_path: str, output_device: int | str | None = None) -> tuple[bool, str | None]:
+    """Play WAV audio synchronously under a playback lock to prevent overlapping speech."""
+    if not audio_path or not os.path.exists(audio_path):
+        return False, f"Audio file '{audio_path}' missing."
+    with _PLAYBACK_LOCK:
+        try:
+            data, fs = sf.read(audio_path, dtype="float32")
+            if len(data) == 0:
+                return False, "Audio file is empty."
+            dev_arg = None
+            if output_device not in (None, ""):
+                dev_arg = int(output_device) if str(output_device).isdigit() else output_device
+            sd.play(data, fs, device=dev_arg)
+            sd.wait()
+            return True, None
+        except Exception as exc:
+            print(f"[AudioPlay] Warning: Could not play audio through speakers: {exc}")
+            return False, f"Speaker playback error: {exc}"
 
 try:
     from dotenv import load_dotenv

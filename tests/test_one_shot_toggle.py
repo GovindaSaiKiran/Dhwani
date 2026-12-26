@@ -5,7 +5,7 @@ import threading
 import time
 import numpy as np
 
-import gnani_bridge as gb
+import sarvam_bridge as gb
 import web_ui
 from dhwani.artemis_runner import ArtemisResult
 from dhwani.audio_capture import AudioManager, CaptureResult, VADConfig

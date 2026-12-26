@@ -3,7 +3,7 @@
 import subprocess
 import time
 
-import gnani_bridge as gb
+import sarvam_bridge as gb
 import web_ui
 from dhwani.adb_service import ADBService
 from dhwani.audio_capture import CaptureResult

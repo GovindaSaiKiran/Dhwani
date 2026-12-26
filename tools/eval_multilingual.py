@@ -271,7 +271,7 @@ def benchmark_voice_10langs(serial: str) -> None:
     import shutil
     import tempfile
     import soundfile as sf
-    from gnani_bridge import synthesize_speech_detailed
+    from sarvam_bridge import synthesize_speech_detailed
     from dhwani.audio_capture import AudioManager, CaptureResult
     from dhwani.pipeline import DhwaniPipeline
     from dhwani.voice_session import VoiceSessionManager

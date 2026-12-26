@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import gnani_bridge as gb  # noqa: E402
+import sarvam_bridge as gb  # noqa: E402
 from dhwani.adb_service import ADBService  # noqa: E402
 from dhwani.artemis_runner import ArtemisResult  # noqa: E402
 from dhwani.audio_capture import CaptureResult  # noqa: E402

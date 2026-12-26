@@ -33,7 +33,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from dhwani.audio_capture import VADConfig, VADProcessor, calculate_rms  # noqa: E402
-from gnani_bridge import transcribe_audio_detailed  # noqa: E402
+from sarvam_bridge import transcribe_audio_detailed  # noqa: E402
 
 CANDIDATE_RATES = [8000, 16000, 22050, 32000, 44100, 48000]
 CANDIDATE_CHANNELS = [1, 2]

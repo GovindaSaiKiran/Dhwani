@@ -8,7 +8,7 @@ import time
 import numpy as np
 import pytest
 
-import gnani_bridge as gb
+import sarvam_bridge as gb
 import web_ui
 from dhwani.adb_service import ADBService
 from dhwani.audio_capture import AudioManager, CaptureResult, VADConfig

@@ -15,7 +15,7 @@
 - **STT:** `saaras:v4` (`POST https://api.sarvam.ai/speech-to-text`, defaulting to `mode=codemix` for natural Tenglish/Hinglish/Tanglish speech)
 - **TTS:** `bulbul:v3` (`POST https://api.sarvam.ai/text-to-speech`, warm Pan-Indian speakers: `priya`, `simran`, `aditya`, `ishita`, `shubh`)
 - **Conversational Reasoning:** `sarvam-105b-conversations` (`POST https://api.sarvam.ai/v2/chat/completions`) for multi-turn Indic dialogue
-- **Optional Legacy Fallback:** Seamless provider switch (`DHWANI_VOICE_PROVIDER=auto|sarvam|gnani`) keeps backward compatibility with `gnani_bridge.py`.
+- **Voice Provider:** Sarvam AI only (`sarvam_bridge.py` via `dhwani/voice_provider.py`).
 
 ---
 
@@ -56,7 +56,7 @@
 ## ✨ Key Capabilities
 
 1. **11 Pan-Indian Languages + Code-Mixing:** English (India), Telugu, Hindi, Tamil, Kannada, Malayalam, Bengali, Marathi, Gujarati, Punjabi, and Odia (`or-IN`, automatically mapped to Sarvam's `od-IN`), plus Tenglish/Hinglish/Tanglish.
-2. **Sarvam-First Provider Router (`dhwani/voice_provider.py`):** Automatically selects Sarvam AI when `SARVAM_API_KEY` is configured (or forces it via `DHWANI_VOICE_PROVIDER=sarvam`), with clean fallback to Gnani AI when only `GNANI_API_KEY` is present.
+2. **Sarvam AI Provider Interface (`dhwani/voice_provider.py`):** Routes all STT, TTS, and voice metadata directly through `sarvam_bridge.py` (`saaras:v4` + `bulbul:v3`).
 3. **Sarvam V2 Chat Reasoning (`dhwani/llm_client.py`):** Uses `sarvam-105b-conversations` for text-only conversational slot filling and reasoning; falls back cleanly to Gemini / OpenRouter (and uses Gemini/OpenRouter for multimodal screenshot grounding).
 4. **Daily-Life & API-Free Maps Workflows:** Call history/disambiguated calling, verified WhatsApp send flow, MediaStore file & PDF readback, YouTube search/play, Clock alarms, Play Store checks, and UI-based Google Maps navigation.
 5. **Universal Android Automation:** Dynamic installed-app discovery, multi-framework UI perception, live `wm size` scaling, popup/scroll recovery, and embedded **Artemis** multimodal agent fallback.
@@ -142,12 +142,11 @@ python -m pytest tests -q
 ```
 Dhwani/
 ├── sarvam_bridge.py       # Sarvam AI Saaras v4 STT & Bulbul v3 TTS bridge
-├── gnani_bridge.py        # Legacy Gnani AI STT/TTS bridge (optional fallback)
 ├── web_ui.py              # Flask + Socket.IO Web Console & REST API
 ├── voice_commander.py     # CLI & continuous voice runner
 ├── verify_voice_os.py     # Manual live-device verification script
 ├── dhwani/
-│   ├── voice_provider.py  # Provider router (Sarvam preferred, Gnani fallback)
+│   ├── voice_provider.py  # Sarvam AI voice provider interface
 │   ├── llm_client.py      # Sarvam V2 chat + Gemini/OpenRouter multimodal LLM
 │   ├── voice_session.py   # Unified VoiceSessionManager & state machine
 │   ├── audio_capture.py   # VAD, half-duplex gate & AudioManager

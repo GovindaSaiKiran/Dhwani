@@ -103,7 +103,6 @@ from dhwani.voice_provider import (
     synthesize_speech,
     transcribe_audio as gnani_transcribe,
 )
-from gnani_bridge import GNANI_API_KEY, KEY_ID_HEADER
 
 ACTIVE_VOICE = os.getenv("ACTIVE_VOICE", "Lakshmi")
 
